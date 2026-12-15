@@ -12,45 +12,35 @@ function escapeHtml(value) {
 
 function render(state) {
   const cfg = state.config || {};
-  const adapter = state.adapter || {};
   const operator = state.operator || {};
-  const mode = cfg.mode || "ide";
+  const relay = state.relay || {};
   const badge = $("status");
 
-  if (adapter.status === "outdated") {
-    badge.className = "status warn";
-    badge.textContent = "已停止：适配器需要更新";
-  } else if (mode !== "ide" && state.relay && state.relay.ok && state.cookies > 0) {
-    badge.className = "status ok";
-    badge.textContent = "Bridge 模式：网关会话已同步";
-  } else if (mode !== "bridge" && operator.connected) {
+  if (operator.connected) {
     badge.className = "status ok";
     badge.textContent = "IDE 模式：Web Terminal 已连接";
-  } else if (mode !== "bridge" && operator.error) {
+  } else if (operator.error) {
     badge.className = "status warn";
     badge.textContent = "IDE 模式未就绪：" + operator.error;
   } else {
     badge.className = "status idle";
-    badge.textContent = "未就绪：" + (adapter.reason || "等待页面信号");
+    badge.textContent = "未就绪：请打开 -proxy-8090 Web Terminal 页面";
   }
 
   const rows = [
-    ["mode", mode],
-    ["adapter", `${state.adapterVersion} / ${adapter.status}`],
-    ["maas", state.observed.maas || "—"],
-    ["api shape", state.observed.apiShapeOk === null ? "—" : state.observed.apiShapeOk ? "ok" : "changed"],
     ["operator", operator.connected ? "connected" : (operator.error || "idle")],
-    ["gateway", state.gatewayBase || "—"],
-    ["cookies", String(state.cookies)],
-    ["relay", state.relay && state.relay.ok ? "connected" : (state.relay && state.relay.error) || "—"],
-    ["last sync", fmtTime(state.lastSync)],
+    ["tab", operator.tabId == null ? "—" : String(operator.tabId)],
+    ["last poll", fmtTime(operator.lastPoll)],
+    ["relay", relay.ok ? "connected" : (relay.error || "—")],
+    ["instance", cfg.instance || "—"],
+    ["ide port", cfg.idePort || "—"],
   ];
   $("facts").innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${escapeHtml(v)}</dd>`).join("");
 
   if (document.activeElement !== $("relayUrl")) $("relayUrl").value = cfg.relayUrl || "";
   if (document.activeElement !== $("relayToken")) $("relayToken").value = cfg.relayToken || "";
   if (document.activeElement !== $("instance")) $("instance").value = cfg.instance || "";
-  if (document.activeElement !== $("mode")) $("mode").value = mode;
+  if (document.activeElement !== $("idePort")) $("idePort").value = cfg.idePort || "8090";
 }
 
 async function refresh() {
@@ -71,29 +61,27 @@ $("save").addEventListener("click", () => {
   send({
     type: "set_config",
     config: {
-      mode: $("mode").value,
       relayUrl: $("relayUrl").value.trim(),
       relayToken: $("relayToken").value.trim(),
       instance: $("instance").value.trim(),
+      idePort: ($("idePort").value || "8090").trim(),
     },
   });
 });
 
-$("sync").addEventListener("click", () => send({ type: "force_sync" }));
+$("refresh").addEventListener("click", () => send({ type: "refresh" }));
 
 function instance() {
   return ($("instance").value || "2509763").trim();
 }
 
+function idePort() {
+  return ($("idePort").value || "8090").trim();
+}
+
 $("openTerm").addEventListener("click", () => {
   api.tabs.create({
-    url: `https://${instance()}-proxy-8090.dsw-gateway-cn-hangzhou.data.aliyun.com/`,
-  });
-});
-
-$("open9806").addEventListener("click", () => {
-  api.tabs.create({
-    url: `https://${instance()}-proxy-9806.dsw-gateway-cn-hangzhou.data.aliyun.com/health`,
+    url: `https://${instance()}-proxy-${idePort()}.dsw-gateway-cn-hangzhou.data.aliyun.com/`,
   });
 });
 

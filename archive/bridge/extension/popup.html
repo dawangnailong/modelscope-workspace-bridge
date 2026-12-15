@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      :root { color-scheme: light dark; }
+      body {
+        width: 360px;
+        margin: 0;
+        padding: 14px;
+        font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+      h1 { font-size: 13px; margin: 0 0 10px; }
+      .status { padding: 7px 9px; border-radius: 6px; margin-bottom: 10px; }
+      .ok { background: #e6f4ea; color: #1b5e20; }
+      .warn { background: #fdecea; color: #8e1b14; }
+      .idle { background: #eceff1; color: #37474f; }
+      dl { display: grid; grid-template-columns: 84px 1fr; gap: 3px 8px; margin: 0 0 12px; }
+      dt { opacity: 0.65; }
+      dd { margin: 0; word-break: break-all; }
+      label { display: block; margin-bottom: 8px; }
+      label span { display: block; opacity: 0.65; margin-bottom: 2px; }
+      input, select {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 5px 7px;
+        font: inherit;
+        border: 1px solid #bbb;
+        border-radius: 5px;
+        background: transparent;
+      }
+      .row { display: flex; gap: 8px; margin-bottom: 8px; }
+      button {
+        flex: 1;
+        padding: 6px 8px;
+        font: inherit;
+        border: 1px solid #888;
+        border-radius: 5px;
+        cursor: pointer;
+      }
+      button.wide { width: 100%; }
+      p.hint { opacity: 0.6; margin: 10px 0 0; }
+    </style>
+  </head>
+  <body>
+    <h1>WMC Workspace Bridge</h1>
+    <div id="status" class="status idle">加载中…</div>
+    <dl id="facts"></dl>
+
+    <label>
+      <span>Mode</span>
+      <select id="mode">
+        <option value="ide">ide — 不读取 cookie，操作 Web Terminal</option>
+        <option value="bridge">bridge — 镜像网关会话给 relay</option>
+        <option value="both">both</option>
+      </select>
+    </label>
+    <label><span>Relay URL</span><input id="relayUrl" spellcheck="false" /></label>
+    <label><span>Relay Token</span><input id="relayToken" type="password" spellcheck="false" /></label>
+    <label><span>Instance</span><input id="instance" spellcheck="false" /></label>
+
+    <div class="row">
+      <button id="save">保存并同步</button>
+      <button id="sync">立即同步</button>
+    </div>
+    <div class="row">
+      <button id="openTerm">打开 Web Terminal</button>
+      <button id="open9806">打开 9806 登录页</button>
+    </div>
+    <p class="hint">
+      ide 模式：打开一次 <code>-proxy-8090</code> 的 Web Terminal 并保持标签页。
+      扩展只在该页内执行文件/终端操作，不把会话交给本机进程。
+      maas 版本或 paid/get 响应变化时会停止服务并提示更新。
+    </p>
+    <script src="popup.js"></script>
+  </body>
+</html>

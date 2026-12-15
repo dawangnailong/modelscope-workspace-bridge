@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Simulates the ide-mode content script (web-terminal page) against a live
-web-terminal at 127.0.0.1:8090, and drives the relay's /ide endpoints."""
+"""Simulates operator.js (web-terminal page) against a live/mocked web-terminal
+at 127.0.0.1:8090 and drives the IDE-only relay endpoints.
+
+Needs websocket-client; a local mock is in tests/mock_web_terminal.py."""
 import json
 import subprocess
 from pathlib import Path
@@ -119,7 +121,7 @@ def operator_loop():
 
 def main():
     proc = subprocess.Popen(
-        [sys.executable, str(ROOT / "relay" / "relay.py"), "--port", "8790", "--token", TOKEN, "--allow-any"],
+        [sys.executable, str(ROOT / "relay" / "relay.py"), "--port", "8790", "--token", TOKEN],
         cwd=str(ROOT),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -182,7 +184,13 @@ def main():
         check("mcp ide_term_exec", status == 200 and "via-mcp" in text, body)
         status, body = req(RELAY + "/mcp", "POST", {"jsonrpc": "2.0", "id": 10, "method": "tools/list"}, hdr)
         names = [t["name"] for t in body["result"]["tools"]]
-        check("mcp lists both channels", "shell_exec" in names and "ide_term_exec" in names, names)
+        check("mcp lists ide tools only", "ide_term_exec" in names and "shell_exec" not in names and all(n.startswith("ide_") for n in names), names)
+        status, body = req(RELAY + "/v1/exec", "POST", {"command": "x"}, hdr)
+        check("archived bridge endpoint removed (/v1/exec)", status == 404, f"{status} {str(body)[:120]}")
+        status, body = req(RELAY + "/sync", "POST", {"cookies": []}, {"X-Relay-Token": TOKEN})
+        check("archived bridge endpoint removed (/sync)", status == 404, f"{status} {str(body)[:120]}")
+        status, body = req(RELAY + "/healthz")
+        check("healthz reports ide mode", body.get("mode") == "ide" and "bridge" not in body, body)
 
         # kill session
         if sid:

@@ -1,23 +1,66 @@
+// IDE-only extension service-worker harness (Node, no dependencies).
+// Spins up a mock relay HTTP server and verifies background.js long-polls it,
+// forwards jobs to the open -proxy-8090 tab, posts results back, and never
+// touches cookies.
 const fs = require("fs");
+const http = require("http");
+const path = require("path");
 const vm = require("vm");
 
-const RELAY = process.env.RELAY_URL || "http://127.0.0.1:8790";
-const TOKEN = process.env.TOKEN || "bridge-token";
-const store = {
-  config: { mode: "bridge", relayUrl: RELAY, relayToken: TOKEN, instance: "2509763", idePort: "8090", gatewayOverride: "" },
-};
-let listener = null;
-let notification = null;
+const TOKEN = "ide-test-token";
+const job = { id: "job-1", action: "term_sessions", args: {} };
+let polls = 0;
+let jobSent = false;
+const results = [];
+const authHeaders = [];
+const sentToTab = [];
 
-const cookies = [
+const server = http.createServer((req, res) => {
+  if (req.method === "GET" && req.url.startsWith("/ext/next")) {
+    authHeaders.push(req.headers["x-relay-token"]);
+    if (req.headers["x-relay-token"] === "bad-token") {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: "relay_token_invalid" }));
+      return;
+    }
+    polls += 1;
+    if (polls === 1) {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (!jobSent) {
+      jobSent = true;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(job));
+      return;
+    }
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+  if (req.method === "POST" && req.url === "/ext/result") {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      results.push(JSON.parse(body));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+
+let listener = null;
+const store = {
+  config: { relayUrl: "", relayToken: TOKEN, instance: "2516154", idePort: "8090" },
+};
+const TABS = [
   {
-    name: "sess",
-    value: "abc",
-    domain: ".dsw-gateway-cn-hangzhou.data.aliyun.com",
-    path: "/",
-    secure: true,
-    hostOnly: false,
-    expirationDate: Date.now() / 1000 + 3600,
+    id: 42,
+    url: "https://2516154-proxy-8090.dsw-gateway-cn-hangzhou.data.aliyun.com/dsw-2516154/proxy/8090/",
   },
 ];
 
@@ -27,15 +70,15 @@ global.chrome = {
       get: async () => ({ config: store.config }),
       set: async (obj) => { Object.assign(store, obj); },
     },
-    onChanged: { addListener() {} },
   },
-  cookies: { getAll: async () => cookies, onChanged: { addListener() {} } },
   action: { setBadgeText() {}, setBadgeBackgroundColor() {}, setTitle() {} },
-  notifications: { create(id, opts) { notification = { id, opts }; } },
   alarms: { create() {}, onAlarm: { addListener() {} } },
   tabs: {
-    query: async () => [],
-    sendMessage: async () => { throw new Error("no tab"); },
+    query: async () => TABS,
+    sendMessage: async (tabId, message) => {
+      sentToTab.push({ tabId, message });
+      return { ok: true, result: { sessions: [] } };
+    },
   },
   runtime: {
     getURL: (p) => "chrome-extension://test/" + p,
@@ -44,11 +87,6 @@ global.chrome = {
     onMessage: { addListener(fn) { listener = fn; } },
   },
 };
-
-vm.runInThisContext(
-  fs.readFileSync(require("path").resolve(__dirname, "..", "extension", "background.js"), "utf8"),
-  { filename: "background.js" }
-);
 
 const send = (msg) => new Promise((resolve) => listener(msg, null, resolve));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -60,67 +98,53 @@ function check(name, cond, extra) {
 }
 
 (async () => {
-  await sleep(600);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  store.config.relayUrl = `http://127.0.0.1:${port}`;
 
-  const r1 = await send({
-    type: "page_report",
-    report: {
-      href: "https://www.modelscope.cn/code/workspace",
-      origin: "https://www.modelscope.cn",
-      maas: "2.13.196",
-      apiShapeOk: true,
-      gatewayHosts: ["2509763-proxy-9889.dsw-gateway-cn-hangzhou.data.aliyun.com"],
-    },
-  });
-  check("adapter ok on known maas", r1.state.adapter.status === "ok", JSON.stringify(r1.state.adapter));
-  check(
-    "gateway base rewritten to 9806",
-    r1.state.gatewayBase === "https://2509763-proxy-9806.dsw-gateway-cn-hangzhou.data.aliyun.com",
-    r1.state.gatewayBase
-  );
-  check("relay connected", r1.state.relay.ok === true, JSON.stringify(r1.state.relay));
-  check("cookies counted", r1.state.cookies === 1, String(r1.state.cookies));
+  const extDir = path.resolve(__dirname, "..", "extension");
+  vm.runInThisContext(fs.readFileSync(path.join(extDir, "background.js"), "utf8"), { filename: "background.js" });
 
-  const rc = await send({ type: "set_config", config: { gatewayOverride: "http://127.0.0.1:8791" } });
-  check("gateway override wins", rc.state.gatewayBase === "http://127.0.0.1:8791", rc.state.gatewayBase);
+  // 1. manifest hardening: no cookie permission, no modelscope page scripts
+  for (const name of ["manifest.json", "manifest.firefox.json"]) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(extDir, name), "utf8"));
+    check(`${name}: no cookies permission`, !(manifest.permissions || []).includes("cookies"), manifest.permissions);
+    const matches = (manifest.content_scripts || []).flatMap((c) => c.matches || []);
+    check(`${name}: no modelscope content script`, !matches.some((m) => m.includes("modelscope.cn")), matches);
+    check(`${name}: operator only`, (manifest.content_scripts || []).every((c) => (c.js || []).join(",") === "operator.js"), manifest.content_scripts);
+  }
 
-  const exec = await fetch(RELAY + "/v1/exec", {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: "Bearer " + TOKEN },
-    body: JSON.stringify({ command: "echo hi" }),
-  });
-  const execBody = await exec.json();
-  check("exec through relay", exec.status === 200 && /ran: echo hi/.test(JSON.stringify(execBody)), JSON.stringify(execBody));
+  // 2. initial poll (204) then job dispatch + result
+  for (let i = 0; i < 60 && results.length === 0; i++) await sleep(50);
+  check("polled relay with relay token", authHeaders.length >= 1 && authHeaders[0] === TOKEN, authHeaders);
+  check("job forwarded to web-terminal tab", sentToTab.length === 1 && sentToTab[0].tabId === 42 && sentToTab[0].message.job.id === "job-1", JSON.stringify(sentToTab));
+  check("result posted to relay", results.length === 1 && results[0].id === "job-1" && results[0].ok === true && JSON.stringify(results[0].result) === JSON.stringify({ sessions: [] }), JSON.stringify(results));
 
-  const back = await send({ type: "set_config", config: { gatewayOverride: "" } });
-  check("gateway override cleared", back.state.gatewayBase.indexOf("-proxy-9806.dsw-gateway-") !== -1, back.state.gatewayBase);
+  const s1 = await send({ type: "get_state" });
+  check("state reports operator connected", s1.state.operator.connected === true && s1.state.relay.ok === true, JSON.stringify(s1.state));
+  check("state exposes no cookie fields", !("cookies" in s1.state) && !("adapter" in s1.state), JSON.stringify(s1.state));
 
-  const r2 = await send({
-    type: "page_report",
-    report: {
-      href: "https://www.modelscope.cn/code/workspace",
-      origin: "https://www.modelscope.cn",
-      maas: "2.14.0",
-      apiShapeOk: true,
-      gatewayHosts: ["2509763-proxy-9889.dsw-gateway-cn-hangzhou.data.aliyun.com"],
-    },
-  });
-  check("adapter outdated on new maas", r2.state.adapter.status === "outdated", JSON.stringify(r2.state.adapter));
-  check("notification raised", notification && notification.id === "adapter-outdated", JSON.stringify(notification));
+  // 3. bad relay token marks relay unhealthy and operator disconnected
+  await send({ type: "set_config", config: { relayToken: "bad-token" } });
+  await sleep(800);
+  const s2 = await send({ type: "get_state" });
+  check("401 marks relay unhealthy", s2.state.relay.ok === false && /401/.test(s2.state.relay.error), JSON.stringify(s2.state.relay));
+  check("401 disconnects operator", s2.state.operator.connected === false, JSON.stringify(s2.state.operator));
 
-  const refused = await fetch(RELAY + "/v1/exec", {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: "Bearer " + TOKEN },
-    body: JSON.stringify({ command: "echo hi" }),
-  });
-  const refusedBody = await refused.json();
-  check("relay refuses after drift", refused.status === 503 && refusedBody.error === "adapter_not_ready", JSON.stringify(refusedBody));
+  // 4. restoring the token recovers
+  await send({ type: "set_config", config: { relayToken: TOKEN } });
+  await sleep(800);
+  const s3 = await send({ type: "get_state" });
+  check("recovers after config fix", s3.state.relay.ok === true && s3.state.operator.connected === true, JSON.stringify(s3.state));
 
   if (failed) {
     console.log("FAILED: " + failed);
+    server.close();
     process.exit(1);
   }
   console.log("all extension checks passed");
+  server.close();
+  process.exit(0);
 })().catch((err) => {
   console.error("harness error:", err);
   process.exit(1);

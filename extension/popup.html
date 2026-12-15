@@ -38,7 +38,6 @@
         border-radius: 5px;
         cursor: pointer;
       }
-      button.wide { width: 100%; }
       p.hint { opacity: 0.6; margin: 10px 0 0; }
     </style>
   </head>
@@ -47,30 +46,21 @@
     <div id="status" class="status idle">加载中…</div>
     <dl id="facts"></dl>
 
-    <label>
-      <span>Mode</span>
-      <select id="mode">
-        <option value="ide">ide — 不读取 cookie，操作 Web Terminal</option>
-        <option value="bridge">bridge — 镜像网关会话给 relay</option>
-        <option value="both">both</option>
-      </select>
-    </label>
     <label><span>Relay URL</span><input id="relayUrl" spellcheck="false" /></label>
     <label><span>Relay Token</span><input id="relayToken" type="password" spellcheck="false" /></label>
     <label><span>Instance</span><input id="instance" spellcheck="false" /></label>
+    <label><span>Web Terminal Port</span><input id="idePort" spellcheck="false" /></label>
 
     <div class="row">
-      <button id="save">保存并同步</button>
-      <button id="sync">立即同步</button>
+      <button id="save">保存</button>
+      <button id="refresh">重新连接</button>
     </div>
     <div class="row">
       <button id="openTerm">打开 Web Terminal</button>
-      <button id="open9806">打开 9806 登录页</button>
     </div>
     <p class="hint">
-      ide 模式：打开一次 <code>-proxy-8090</code> 的 Web Terminal 并保持标签页。
-      扩展只在该页内执行文件/终端操作，不把会话交给本机进程。
-      maas 版本或 paid/get 响应变化时会停止服务并提示更新。
+      IDE 模式：打开一次 <code>-proxy-8090</code> 的 Web Terminal 并保持标签页。
+      扩展只在该页内执行文件/终端操作，不读取 cookie，也不把会话交给本机进程。
     </p>
     <script src="popup.js"></script>
   </body>
