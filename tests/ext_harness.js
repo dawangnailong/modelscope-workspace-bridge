@@ -55,12 +55,12 @@ const server = http.createServer((req, res) => {
 
 let listener = null;
 const store = {
-  config: { relayUrl: "", relayToken: TOKEN, instance: "2516154", idePort: "8090" },
+  config: { relayUrl: "", relayToken: TOKEN },
 };
 const TABS = [
   {
     id: 42,
-    url: "https://2516154-proxy-8090.dsw-gateway-cn-hangzhou.data.aliyun.com/dsw-2516154/proxy/8090/",
+    url: "https://www.modelscope.cn/code/workspace?type=running",
   },
 ];
 
@@ -105,19 +105,23 @@ function check(name, cond, extra) {
   const extDir = path.resolve(__dirname, "..", "extension");
   vm.runInThisContext(fs.readFileSync(path.join(extDir, "background.js"), "utf8"), { filename: "background.js" });
 
-  // 1. manifest hardening: no cookie permission, no modelscope page scripts
+  // 1. manifest hardening: no cookie permission, scripts scoped to the web-IDE iframe
   for (const name of ["manifest.json", "manifest.firefox.json"]) {
     const manifest = JSON.parse(fs.readFileSync(path.join(extDir, name), "utf8"));
     check(`${name}: no cookies permission`, !(manifest.permissions || []).includes("cookies"), manifest.permissions);
     const matches = (manifest.content_scripts || []).flatMap((c) => c.matches || []);
-    check(`${name}: no modelscope content script`, !matches.some((m) => m.includes("modelscope.cn")), matches);
-    check(`${name}: operator only`, (manifest.content_scripts || []).every((c) => (c.js || []).join(",") === "operator.js"), manifest.content_scripts);
+    check(`${name}: only workspace web-IDE iframe matched`, matches.length > 0 && matches.every((m) => m.startsWith("https://www.modelscope.cn/notebook/main.html")), matches);
+    check(`${name}: no gateway host permission`, !(manifest.host_permissions || []).some((h) => h.includes("aliyun.com")), manifest.host_permissions);
+    const js = (manifest.content_scripts || []).flatMap((c) => c.js || []);
+    check(`${name}: main-world inject + isolated content`, js.includes("workspace_inject.js") && js.includes("workspace_content.js"), js);
+    const inject = (manifest.content_scripts || []).find((c) => (c.js || []).includes("workspace_inject.js"));
+    check(`${name}: inject runs in MAIN world`, inject && inject.world === "MAIN", inject);
   }
 
   // 2. initial poll (204) then job dispatch + result
   for (let i = 0; i < 60 && results.length === 0; i++) await sleep(50);
   check("polled relay with relay token", authHeaders.length >= 1 && authHeaders[0] === TOKEN, authHeaders);
-  check("job forwarded to web-terminal tab", sentToTab.length === 1 && sentToTab[0].tabId === 42 && sentToTab[0].message.job.id === "job-1", JSON.stringify(sentToTab));
+  check("job forwarded to workspace tab", sentToTab.length === 1 && sentToTab[0].tabId === 42 && sentToTab[0].message.job.id === "job-1", JSON.stringify(sentToTab));
   check("result posted to relay", results.length === 1 && results[0].id === "job-1" && results[0].ok === true && JSON.stringify(results[0].result) === JSON.stringify({ sessions: [] }), JSON.stringify(results));
 
   const s1 = await send({ type: "get_state" });

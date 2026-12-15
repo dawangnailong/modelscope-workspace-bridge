@@ -1,27 +1,32 @@
 # modelscope-workspace-bridge
 
-Bridge a local MCP-capable agent to a ModelScope DSW workspace through a
-browser extension and a loopback-only relay. The supported channel is **IDE
-mode only**: jobs run same-origin inside an open web-terminal tab, so no cloud
-credentials are read, exported, or written to disk.
+Bridge a local MCP-capable agent to a ModelScope workspace through a browser
+extension and a loopback-only relay. Jobs execute inside the **web IDE embedded
+in `modelscope.cn/code/workspace`** (`/notebook/main.html` iframe), using the
+page's own session. No cookies are read, exported, or written to disk.
 
 The project is two cooperating pieces:
 
 | Piece | Role |
 | --- | --- |
 | `relay/relay.py` | Loopback HTTP server that speaks MCP JSON-RPC and exposes IDE convenience endpoints. No third-party dependencies. |
-| `extension/` | Chrome / Firefox MV3 extension that keeps a `-proxy-8090` web-terminal tab open and executes relay jobs inside it. |
+| `extension/` | Chrome / Firefox MV3 extension that polls the relay and drives the workspace web-IDE iframe through `window.__hermes`. |
 
-## IDE channel
+## How it works
 
-The extension long-polls the relay for jobs over `127.0.0.1` and forwards each
-job to the `-proxy-8090` web-terminal tab. `operator.js` runs same-origin in
-that tab and performs file and tmux operations using the page's own session.
-The extension does not request the `cookies` permission and has no content
-script on `modelscope.cn`.
-
-> The old cookie-mirroring "bridge" channel (v0.2.0) has been archived under
-> [`archive/bridge/`](archive/bridge/README.md). It is not loaded or tested.
+- `extension/workspace_inject.js` (MAIN world) is injected into the same-origin
+  web-IDE iframe `https://www.modelscope.cn/notebook/main.html*`. It resolves
+  the workbench's core services (`terminalService`, `commandService`) via
+  `window.__hermes.workbench.getCoreService(() => "<serviceId>")` and executes
+  terminal/file jobs in a terminal instance (`getActiveOrCreateInstance()`),
+  using shell markers + `onData` to capture output.
+- `extension/workspace_content.js` (isolated world) forwards `ide_job` messages
+  from the service worker to the MAIN-world script over `postMessage`.
+- `extension/background.js` long-polls the loopback relay, picks the active
+  `modelscope.cn/code/workspace` tab, and posts results back.
+- The extension requests only `storage`, `alarms`, and `tabs`, with host
+  permission for `https://www.modelscope.cn/*` and loopback. It never requests
+  `cookies` and has no host access to the gateway domain.
 
 ## Quick start
 
@@ -47,13 +52,13 @@ script on `modelscope.cn`.
 
    - **Relay URL** — default `http://127.0.0.1:8790`.
    - **Relay Token** — the token printed by the relay.
-   - **Instance** — your workspace instance number.
-   - **Web Terminal Port** — default `8090`.
 
-   Then open the `-proxy-8090` web terminal once (the popup's *打开 Web
-   Terminal* button) and leave the tab open.
+4. **Open the workspace.** Go to `https://www.modelscope.cn/code/workspace`
+   with your instance running and keep the tab open once the web IDE has
+   loaded (file tree visible). The popup should show *IDE 模式：Workspace Web
+   IDE 已连接*.
 
-4. **Point an MCP client at the relay.**
+5. **Point an MCP client at the relay.**
 
    ```text
    POST http://127.0.0.1:8790/mcp
@@ -65,14 +70,15 @@ script on `modelscope.cn`.
 
 ## Tools
 
-All tools require the open web-terminal tab:
+All tools require the workspace web-IDE tab:
 
 - `ide_file_list` — list a directory
-- `ide_file_read` / `ide_file_write` — read or write a text file
-- `ide_term_exec` — run a command in a tmux shell, returning output + exit code
-- `ide_term_sessions` — list tmux sessions
-- `ide_term_kill` — kill a tmux session by id
-- `ide_snapshot` — URL, title and visible text of the terminal tab
+- `ide_file_read` / `ide_file_write` — read or write a text file (UTF-8 via base64)
+- `ide_term_exec` — run a command in the web IDE's terminal, returning output + exit code
+- `ide_term_sessions` — list bridge-managed terminal sessions
+- `ide_term_kill` — dispose a bridge-managed terminal session
+- `ide_snapshot` — URL, title and visible text of the web-IDE iframe
+- `ide_probe` — diagnostics: exposed core services and terminal state
 
 ## Endpoints
 
@@ -80,8 +86,8 @@ All tools require the open web-terminal tab:
 | --- | --- | --- | --- |
 | `POST` | `/mcp` | bearer | MCP JSON-RPC |
 | `POST` | `/ide/<action>` | bearer | file/terminal shortcut |
-| `GET` | `/healthz` | none | operator status |
-| `POST` | `/ext/hello` | relay token | IDE tab announces itself |
+| `GET` | `/healthz` | none | operator status + diagnostics note |
+| `POST` | `/ext/hello` | relay token | extension reports content/tab diagnostics |
 | `GET` | `/ext/next` | relay token | long-poll for the next job |
 | `POST` | `/ext/result` | relay token | job result |
 
@@ -91,12 +97,21 @@ The relay binds `127.0.0.1` by default. Do not expose it to a network.
 
 - The HTTP surface is loopback-only and gated by a bearer token for every
   MCP/IDE call; extension callbacks use a separate `x-relay-token` header.
-- The extension never reads or exports gateway cookies; it requests only
-  `storage`, `alarms`, and `tabs`, with host access limited to the gateway
-  origin and loopback relay.
-- Jobs execute same-origin inside the user's open web-terminal tab; the relay
-  process handles job metadata and results, never credentials.
+- The extension never reads or exports gateway cookies; it does not request the
+  `cookies` permission and has no host permission for the gateway domain.
+- Jobs execute inside the user's own web-IDE iframe using its existing page
+  session; the relay process handles job metadata and results, never credentials.
 - No cloud credentials are persisted by the extension or the relay.
+
+## Archived channels
+
+- `archive/bridge/` — v0.2.0 cookie-mirroring "bridge" channel (`/sync`,
+  `/v1/exec`, adapter drift checks, workspace page content scripts).
+- `archive/web-terminal/` — v0.3.0 `-proxy-8090` web-terminal operator
+  (`/api/sessions`, `/api/files/*`, `/api/ws/term`). That page was not available
+  in the current code-workspace flow.
+
+Neither archive directory is loaded or tested.
 
 This project is not affiliated with ModelScope or Alibaba. Use it only with
 workspaces you own or are authorized to access.
@@ -107,13 +122,10 @@ workspaces you own or are authorized to access.
 python3 tests/run_ext_harness.py   # extension service worker + manifest checks (needs node)
 ```
 
-IDE channel test (needs `websocket-client` and a web terminal on `:8090`;
-for a local mock, run `tests/mock_web_terminal.py` with tornado):
+Relay-level IDE channel test against a local mock (`websocket-client` +
+tornado for the mock web terminal):
 
 ```bash
 python3 tests/mock_web_terminal.py &   # listens on 127.0.0.1:8090
 PYTHONPATH=/path/to/websocket-client python3 tests/test_ide.py
 ```
-
-The archived cookie-bridge tests are kept for reference in
-`archive/bridge/tests/` and are not runnable in place.

@@ -18,13 +18,13 @@ function render(state) {
 
   if (operator.connected) {
     badge.className = "status ok";
-    badge.textContent = "IDE 模式：Web Terminal 已连接";
+    badge.textContent = "IDE 模式：Workspace Web IDE 已连接";
   } else if (operator.error) {
     badge.className = "status warn";
     badge.textContent = "IDE 模式未就绪：" + operator.error;
   } else {
     badge.className = "status idle";
-    badge.textContent = "未就绪：请打开 -proxy-8090 Web Terminal 页面";
+    badge.textContent = "未就绪：请打开 modelscope.cn/code/workspace";
   }
 
   const rows = [
@@ -32,15 +32,12 @@ function render(state) {
     ["tab", operator.tabId == null ? "—" : String(operator.tabId)],
     ["last poll", fmtTime(operator.lastPoll)],
     ["relay", relay.ok ? "connected" : (relay.error || "—")],
-    ["instance", cfg.instance || "—"],
-    ["ide port", cfg.idePort || "—"],
+    ["target", "workspace web IDE"],
   ];
   $("facts").innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${escapeHtml(v)}</dd>`).join("");
 
   if (document.activeElement !== $("relayUrl")) $("relayUrl").value = cfg.relayUrl || "";
   if (document.activeElement !== $("relayToken")) $("relayToken").value = cfg.relayToken || "";
-  if (document.activeElement !== $("instance")) $("instance").value = cfg.instance || "";
-  if (document.activeElement !== $("idePort")) $("idePort").value = cfg.idePort || "8090";
 }
 
 async function refresh() {
@@ -63,26 +60,14 @@ $("save").addEventListener("click", () => {
     config: {
       relayUrl: $("relayUrl").value.trim(),
       relayToken: $("relayToken").value.trim(),
-      instance: $("instance").value.trim(),
-      idePort: ($("idePort").value || "8090").trim(),
     },
   });
 });
 
 $("refresh").addEventListener("click", () => send({ type: "refresh" }));
 
-function instance() {
-  return ($("instance").value || "2509763").trim();
-}
-
-function idePort() {
-  return ($("idePort").value || "8090").trim();
-}
-
-$("openTerm").addEventListener("click", () => {
-  api.tabs.create({
-    url: `https://${instance()}-proxy-${idePort()}.dsw-gateway-cn-hangzhou.data.aliyun.com/`,
-  });
+$("openWorkspace").addEventListener("click", () => {
+  api.tabs.create({ url: "https://www.modelscope.cn/code/workspace" });
 });
 
 refresh();

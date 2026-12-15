@@ -1,28 +1,35 @@
 // Service worker / background script (Chrome MV3 and Firefox MV3).
 // IDE mode only: long-poll the loopback relay for jobs and forward them to the
-// open web-terminal tab (-proxy-8090). The extension never reads cookies.
+// web IDE iframe embedded in the open modelscope.cn/code/workspace tab.
+// The extension never reads cookies.
 const api = globalThis.browser || globalThis.chrome;
 
-const GATEWAY_DOMAIN = "dsw-gateway-cn-hangzhou.data.aliyun.com";
+const WORKSPACE_MATCH = "https://www.modelscope.cn/code/workspace";
 
 const DEFAULT_CONFIG = {
   relayUrl: "http://127.0.0.1:8790",
   relayToken: "",
-  instance: "2509763",
-  idePort: "8090",
 };
 
 const state = {
   config: { ...DEFAULT_CONFIG },
   relay: { ok: false, error: "not polled yet" },
   operator: { connected: false, lastPoll: 0, error: "", tabId: null },
+  content: null, // { href, title, ts } reported by workspace_content.js
+  lastError: "",
+  tabUrls: [],
   ideBusy: false,
-};
+ };
+
+let lastReport = 0;
 
 function publicState() {
   return {
     relay: { ...state.relay },
     operator: { ...state.operator },
+    content: state.content ? { ...state.content } : null,
+    lastError: state.lastError,
+    tabUrls: [...state.tabUrls],
     config: { ...state.config },
   };
 }
@@ -41,6 +48,39 @@ async function postResult(cfg, id, ok, payload) {
     method: "POST",
     headers: { "content-type": "application/json", "x-relay-token": cfg.relayToken },
     body: JSON.stringify(ok ? { id, ok: true, result: payload } : { id, ok: false, error: String(payload) }),
+  });
+}
+
+async function report(cfg) {
+  if (!cfg.relayToken) return;
+  lastReport = Date.now();
+  try {
+    await fetch(cfg.relayUrl.replace(/\/$/, "") + "/ext/hello", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-relay-token": cfg.relayToken },
+      body: JSON.stringify({
+        origin: state.content ? state.content.href : "",
+        href: state.content ? state.content.href : "",
+        mode: "ide",
+        note: {
+          content: state.content,
+          lastError: state.lastError,
+          tabUrls: state.tabUrls,
+          relayOk: state.relay.ok,
+        },
+      }),
+    });
+  } catch {
+    /* relay unreachable; ideTick reports it */
+  }
+}
+
+function workspaceTabs() {
+  return api.tabs.query({ url: "https://www.modelscope.cn/*" }).then((tabs) => {
+    const cands = tabs.filter((t) => (t.url || "").startsWith(WORKSPACE_MATCH));
+    cands.sort((a, b) => (b.active ? 1 : 0) - (a.active ? 1 : 0) || (b.lastAccessed || 0) - (a.lastAccessed || 0));
+    state.tabUrls = cands.map((t) => t.url || "");
+    return cands;
   });
 }
 
@@ -69,6 +109,7 @@ async function ideTick() {
       state.relay = { ok: false, error: String(error && error.message ? error.message : error) };
       state.operator.connected = false;
       state.operator.error = state.relay.error;
+      state.lastError = state.relay.error;
       delay = 2000;
       return;
     } finally {
@@ -80,6 +121,7 @@ async function ideTick() {
       state.relay = { ok: false, error: "relay token rejected (401)" };
       state.operator.connected = false;
       state.operator.error = state.relay.error;
+      state.lastError = state.relay.error;
       delay = 2000;
       return;
     }
@@ -87,6 +129,7 @@ async function ideTick() {
       state.relay = { ok: false, error: `relay HTTP ${response.status}` };
       state.operator.connected = false;
       state.operator.error = state.relay.error;
+      state.lastError = state.relay.error;
       delay = 2000;
       return;
     }
@@ -94,29 +137,54 @@ async function ideTick() {
     if (response.status === 204) {
       state.operator.connected = true;
       state.operator.error = "";
+      if (Date.now() - lastReport > 5000) {
+        await workspaceTabs().catch(() => []);
+        await report(cfg);
+      }
       return;
     }
 
     const job = await response.json();
-    const tabs = await api.tabs.query({ url: `*://*.${GATEWAY_DOMAIN}/*` });
-    const tab = tabs.find((t) => (t.url || "").includes(`-proxy-${cfg.idePort}.`));
-    if (!tab) throw new Error(`no web-terminal tab (-proxy-${cfg.idePort})`);
+    const tabs = await workspaceTabs();
+    if (!tabs.length) throw new Error("no workspace tab (open modelscope.cn/code/workspace)");
 
-    const answer = await api.tabs.sendMessage(tab.id, { type: "ide_job", job });
-    if (!answer) throw new Error("tab returned no answer");
+    let answer = null;
+    let chosen = null;
+    let lastSendError = null;
+    for (const tab of tabs) {
+      try {
+        answer = await api.tabs.sendMessage(tab.id, { type: "ide_job", job });
+        if (answer) {
+          chosen = tab;
+          break;
+        }
+        lastSendError = new Error("tab returned no answer");
+      } catch (error) {
+        lastSendError = error;
+      }
+    }
+    if (!answer) {
+      const detail = lastSendError && lastSendError.message ? lastSendError.message : "unknown";
+      throw new Error("workspace content script not ready: " + detail);
+    }
     if (answer.ok === false) {
       await postResult(cfg, job.id, false, answer.error || "operator error");
     } else {
       await postResult(cfg, job.id, true, answer.result);
     }
-    state.operator = { connected: true, lastPoll: Date.now(), error: "", tabId: tab.id };
+    state.operator = { connected: true, lastPoll: Date.now(), error: "", tabId: chosen.id };
+    state.lastError = "";
   } catch (error) {
     state.operator.connected = false;
     state.operator.error = String(error && error.message ? error.message : error);
+    state.lastError = state.operator.error;
     delay = 1000;
   } finally {
     state.ideBusy = false;
     updateBadge();
+    if (state.lastError && Date.now() - lastReport > 5000) {
+      report(state.config).catch(() => {});
+    }
     setTimeout(() => {
       ideTick().catch(() => {});
     }, delay);
@@ -130,7 +198,7 @@ function updateBadge() {
   api.action.setBadgeText({ text });
   api.action.setBadgeBackgroundColor({ color: "#8d8d8d" });
   api.action.setTitle({
-    title: `WMC Workspace Bridge (ide): ${state.operator.connected ? "web terminal connected" : state.relay.ok ? "waiting for web terminal" : state.relay.error}`,
+    title: `WMC Workspace Bridge (ide): ${state.operator.connected ? "workspace web IDE connected" : state.relay.ok ? "waiting for workspace web IDE" : state.relay.error}`,
   });
 }
 
@@ -157,6 +225,13 @@ api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     try {
       if (!message || !message.type) {
         sendResponse({ ok: false, error: "unknown message" });
+        return;
+      }
+      if (message.type === "content_ready") {
+        state.content = { href: String(message.href || ""), title: String(message.title || ""), ts: Date.now() };
+        state.lastError = "";
+        report(state.config).catch(() => {});
+        sendResponse({ ok: true });
         return;
       }
       if (message.type === "get_state") {

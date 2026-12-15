@@ -55,8 +55,15 @@ class Operator:
         self.origin = ""
         self.href = ""
         self.mode = ""
+        self.note: Dict[str, Any] = {}
 
-    def touch(self, origin: str = "", href: str = "", mode: str = "") -> None:
+    def touch(
+        self,
+        origin: str = "",
+        href: str = "",
+        mode: str = "",
+        note: Optional[Dict[str, Any]] = None,
+    ) -> None:
         with self.lock:
             self.last_seen = time.time()
             if origin:
@@ -65,19 +72,22 @@ class Operator:
                 self.href = href
             if mode:
                 self.mode = mode
+            if note is not None:
+                self.note = note
 
-    def connected(self, window: float = 10.0) -> bool:
+    def connected(self, window: float = 35.0) -> bool:
         with self.lock:
             return bool(self.last_seen) and (time.time() - self.last_seen) <= window
 
     def snapshot(self) -> Dict[str, Any]:
         with self.lock:
             return {
-                "connected": bool(self.last_seen) and (time.time() - self.last_seen) <= 10.0,
+                "connected": bool(self.last_seen) and (time.time() - self.last_seen) <= 35.0,
                 "last_seen": self.last_seen,
                 "origin": self.origin,
                 "href": self.href,
                 "mode": self.mode or "ide",
+                "note": dict(self.note),
             }
 
 
@@ -132,7 +142,7 @@ def ide_call(action: str, args: Dict[str, Any], timeout: float = 45.0) -> Dict[s
             "ok": False,
             "status": 503,
             "error": "operator_not_connected",
-            "detail": "open the web-terminal page once, e.g. https://<instance>-proxy-8090.dsw-gateway-cn-hangzhou.data.aliyun.com/",
+            "detail": "open https://www.modelscope.cn/code/workspace and keep the tab open",
         }
     return JOBS.submit(action, args, timeout)
 
@@ -145,6 +155,7 @@ IDE_TOOLS: Dict[str, Dict[str, Any]] = {
     "ide_term_sessions": {"action": "term_sessions", "timeout": 20, "args": [], "required": []},
     "ide_term_kill": {"action": "term_kill", "timeout": 20, "args": ["id"], "required": ["id"]},
     "ide_snapshot": {"action": "snapshot", "timeout": 20, "args": [], "required": []},
+    "ide_probe": {"action": "probe", "timeout": 30, "args": [], "required": []},
 }
 
 
@@ -208,6 +219,11 @@ IDE_TOOL_DEFS: List[Dict[str, Any]] = [
         "description": "Return URL, title and visible text of the open workspace/terminal tab.",
         "inputSchema": _schema({}, []),
     },
+    {
+        "name": "ide_probe",
+        "description": "Diagnostics: whether the workspace web IDE is reachable and which internal services are exposed.",
+        "inputSchema": _schema({}, []),
+    },
 ]
 
 ALL_TOOLS = IDE_TOOL_DEFS
@@ -251,7 +267,8 @@ def mcp_handle(request: Dict[str, Any]) -> tuple[int, Optional[Dict[str, Any]]]:
         else:
             return err(-32602, f"unknown tool: {name}")
         text = json.dumps(result, ensure_ascii=False)
-        return ok({"content": [{"type": "text", "text": text}], "isError": not result.get("ok", False)})
+        is_error = isinstance(result, dict) and result.get("ok") is False
+        return ok({"content": [{"type": "text", "text": text}], "isError": is_error})
     return err(-32601, f"method not found: {method}")
 
 
@@ -351,10 +368,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(401, {"ok": False, "error": "relay_token_invalid"})
                 return
             payload = self._body() or {}
+            note = payload.get("note")
             OPERATOR.touch(
                 origin=str(payload.get("origin") or ""),
                 href=str(payload.get("href") or ""),
                 mode="ide",
+                note=note if isinstance(note, dict) else None,
             )
             self._json(200, {"ok": True, "operator": OPERATOR.snapshot()})
             return
@@ -401,6 +420,7 @@ class Handler(BaseHTTPRequestHandler):
                 "term_sessions": "ide_term_sessions",
                 "term_kill": "ide_term_kill",
                 "snapshot": "ide_snapshot",
+                "probe": "ide_probe",
             }.get(action)
             if tool_name is None:
                 self._json(404, {"ok": False, "error": "unknown_ide_action", "detail": action})

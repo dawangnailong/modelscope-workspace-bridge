@@ -48,19 +48,18 @@
 
     <label><span>Relay URL</span><input id="relayUrl" spellcheck="false" /></label>
     <label><span>Relay Token</span><input id="relayToken" type="password" spellcheck="false" /></label>
-    <label><span>Instance</span><input id="instance" spellcheck="false" /></label>
-    <label><span>Web Terminal Port</span><input id="idePort" spellcheck="false" /></label>
 
     <div class="row">
       <button id="save">保存</button>
       <button id="refresh">重新连接</button>
     </div>
     <div class="row">
-      <button id="openTerm">打开 Web Terminal</button>
+      <button id="openWorkspace">打开 Workspace</button>
     </div>
     <p class="hint">
-      IDE 模式：打开一次 <code>-proxy-8090</code> 的 Web Terminal 并保持标签页。
-      扩展只在该页内执行文件/终端操作，不读取 cookie，也不把会话交给本机进程。
+      IDE 模式：在 <code>modelscope.cn/code/workspace</code> 打开工作区并保持标签页。
+      扩展只在页面内嵌的 Web IDE（<code>/notebook/main.html</code>）里执行终端/文件操作，
+      不读取 cookie，也不把会话交给本机进程。
     </p>
     <script src="popup.js"></script>
   </body>
