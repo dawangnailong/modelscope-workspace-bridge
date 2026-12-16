@@ -12,32 +12,37 @@ function escapeHtml(value) {
 
 function render(state) {
   const cfg = state.config || {};
-  const operator = state.operator || {};
-  const relay = state.relay || {};
+  const workspace = state.workspace || {};
+  const server = state.server || {};
   const badge = $("status");
 
-  if (operator.connected) {
+  if (workspace.connected) {
     badge.className = "status ok";
-    badge.textContent = "IDE 模式：Workspace Web IDE 已连接";
-  } else if (operator.error) {
+    badge.textContent = "Workspace Web IDE 已连接 · MCP 就绪";
+  } else if (state.lastError) {
     badge.className = "status warn";
-    badge.textContent = "IDE 模式未就绪：" + operator.error;
+    badge.textContent = "未就绪：" + state.lastError;
   } else {
     badge.className = "status idle";
     badge.textContent = "未就绪：请打开 modelscope.cn/code/workspace";
   }
 
+  const callers = cfg.onlyAllowedCallers
+    ? `白名单（${(cfg.allowedCallers || []).length}）`
+    : "所有浏览器扩展";
   const rows = [
-    ["operator", operator.connected ? "connected" : (operator.error || "idle")],
-    ["tab", operator.tabId == null ? "—" : String(operator.tabId)],
-    ["last poll", fmtTime(operator.lastPoll)],
-    ["relay", relay.ok ? "connected" : (relay.error || "—")],
-    ["target", "workspace web IDE"],
+    ["workspace", workspace.connected ? "connected" : "not connected"],
+    ["tab", workspace.tabId == null ? "—" : String(workspace.tabId)],
+    ["last seen", fmtTime(workspace.lastSeen)],
+    ["server id", server.id || "—"],
+    ["mcp", server.protocolVersion ? `MCP ${server.protocolVersion} · ${server.toolCount} tools` : "—"],
+    ["transport", server.transport || "—"],
+    ["callers", callers],
   ];
   $("facts").innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${escapeHtml(v)}</dd>`).join("");
 
-  if (document.activeElement !== $("relayUrl")) $("relayUrl").value = cfg.relayUrl || "";
-  if (document.activeElement !== $("relayToken")) $("relayToken").value = cfg.relayToken || "";
+  if (document.activeElement !== $("onlyAllowed")) $("onlyAllowed").checked = Boolean(cfg.onlyAllowedCallers);
+  if (document.activeElement !== $("allowedCallers")) $("allowedCallers").value = (cfg.allowedCallers || []).join("\n");
 }
 
 async function refresh() {
@@ -58,17 +63,42 @@ $("save").addEventListener("click", () => {
   send({
     type: "set_config",
     config: {
-      relayUrl: $("relayUrl").value.trim(),
-      relayToken: $("relayToken").value.trim(),
+      onlyAllowedCallers: $("onlyAllowed").checked,
+      allowedCallers: $("allowedCallers").value,
     },
   });
 });
 
 $("refresh").addEventListener("click", () => send({ type: "refresh" }));
 
-$("openWorkspace").addEventListener("click", () => {
-  api.tabs.create({ url: "https://www.modelscope.cn/code/workspace" });
+$("copyId").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(api.runtime.id);
+    $("status").textContent = "已复制扩展 ID：" + api.runtime.id;
+  } catch {
+    /* clipboard unavailable */
+  }
+});
+
+$("openWorkspace").addEventListener("click", async () => {
+  const url = "https://www.modelscope.cn/code/workspace";
+  try {
+    const tabs = await api.tabs.query({ url: "https://www.modelscope.cn/*" });
+    const existing = tabs.find((tab) => (tab.url || "").startsWith(url));
+    if (existing) {
+      if (api.windows && existing.windowId != null) await api.windows.update(existing.windowId, { focused: true });
+      else await api.tabs.update(existing.id, { active: true });
+      return;
+    }
+    if (api.windows && typeof api.windows.create === "function") {
+      await api.windows.create({ url, focused: true });
+    } else {
+      await api.tabs.create({ url });
+    }
+  } catch {
+    /* ignore */
+  }
 });
 
 refresh();
-setInterval(refresh, 1500);
+setInterval(refresh, 2000);

@@ -5,7 +5,7 @@
     <style>
       :root { color-scheme: light dark; }
       body {
-        width: 360px;
+        width: 380px;
         margin: 0;
         padding: 14px;
         font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -15,12 +15,14 @@
       .ok { background: #e6f4ea; color: #1b5e20; }
       .warn { background: #fdecea; color: #8e1b14; }
       .idle { background: #eceff1; color: #37474f; }
-      dl { display: grid; grid-template-columns: 84px 1fr; gap: 3px 8px; margin: 0 0 12px; }
+      dl { display: grid; grid-template-columns: 90px 1fr; gap: 3px 8px; margin: 0 0 12px; }
       dt { opacity: 0.65; }
       dd { margin: 0; word-break: break-all; }
       label { display: block; margin-bottom: 8px; }
       label span { display: block; opacity: 0.65; margin-bottom: 2px; }
-      input, select {
+      label.inline { display: flex; align-items: center; gap: 6px; }
+      label.inline span { display: inline; margin: 0; opacity: 1; }
+      input[type="text"], textarea {
         width: 100%;
         box-sizing: border-box;
         padding: 5px 7px;
@@ -28,6 +30,7 @@
         border: 1px solid #bbb;
         border-radius: 5px;
         background: transparent;
+        resize: vertical;
       }
       .row { display: flex; gap: 8px; margin-bottom: 8px; }
       button {
@@ -38,28 +41,37 @@
         border-radius: 5px;
         cursor: pointer;
       }
-      p.hint { opacity: 0.6; margin: 10px 0 0; }
+      p.hint { opacity: 0.65; margin: 10px 0 0; }
+      code { font: inherit; }
     </style>
   </head>
   <body>
-    <h1>WMC Workspace Bridge</h1>
+    <h1>WMC Workspace Bridge · IDE MCP</h1>
     <div id="status" class="status idle">加载中…</div>
     <dl id="facts"></dl>
 
-    <label><span>Relay URL</span><input id="relayUrl" spellcheck="false" /></label>
-    <label><span>Relay Token</span><input id="relayToken" type="password" spellcheck="false" /></label>
+    <label class="inline">
+      <input id="onlyAllowed" type="checkbox" />
+      <span>仅允许白名单中的扩展调用（默认允许所有浏览器扩展）</span>
+    </label>
+    <label>
+      <span>白名单扩展 ID（每行一个）</span>
+      <textarea id="allowedCallers" rows="3" spellcheck="false" placeholder="扩展 A 的 ID&#10;扩展 B 的 ID"></textarea>
+    </label>
 
     <div class="row">
       <button id="save">保存</button>
-      <button id="refresh">重新连接</button>
+      <button id="refresh">刷新状态</button>
     </div>
     <div class="row">
+      <button id="copyId">复制扩展 ID</button>
       <button id="openWorkspace">打开 Workspace</button>
     </div>
     <p class="hint">
-      IDE 模式：在 <code>modelscope.cn/code/workspace</code> 打开工作区并保持标签页。
-      扩展只在页面内嵌的 Web IDE（<code>/notebook/main.html</code>）里执行终端/文件操作，
-      不读取 cookie，也不把会话交给本机进程。
+      MCP 服务就在本扩展内运行，只通过浏览器扩展之间的消息通信对外暴露
+      （其他扩展用 <code>runtime.sendMessage(本扩展 ID, JSON-RPC)</code> 调用）。
+      没有本地服务、没有端口、没有令牌；扩展不读取 cookie、不发起网络请求。
+      在 <code>modelscope.cn/code/workspace</code> 打开工作区并保持标签页即可。
     </p>
     <script src="popup.js"></script>
   </body>

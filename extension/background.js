@@ -1,224 +1,354 @@
 // Service worker / background script (Chrome MV3 and Firefox MV3).
-// IDE mode only: long-poll the loopback relay for jobs and forward them to the
-// web IDE iframe embedded in the open modelscope.cn/code/workspace tab.
-// The extension never reads cookies.
+//
+// The extension IS the IDE MCP server, and everything stays in the browser:
+//   - workspace_inject.js / workspace_content.js drive the web IDE embedded in
+//     the open modelscope.cn/code/workspace tab (same-origin, page session).
+//   - mcp.js implements MCP JSON-RPC 2.0 (initialize / ping / tools/list /
+//     tools/call); tools.js implements the JetBrains-shaped IDE tools.
+//   - This file wires the two and exposes MCP to OTHER BROWSER EXTENSIONS via
+//     runtime.onMessageExternal (one-shot JSON-RPC) and
+//     runtime.onConnectExternal (long-lived port). No HTTP server, no relay,
+//     no token, no network requests, and never any cookie access.
+//
+// The client side (an agent extension, a web worker, an agent page or control
+// page, or a local-agent adapter) is intentionally out of scope: any of them
+// can talk to this server over the extension messaging contract documented in
+// README.md.
 const api = globalThis.browser || globalThis.chrome;
 
+if (typeof importScripts === "function" && typeof WmcMcp === "undefined") {
+  importScripts("mcp.js", "tools.js");
+}
+
 const WORKSPACE_MATCH = "https://www.modelscope.cn/code/workspace";
+const EXTENSION_ORIGIN_RE = /^(chrome|moz|safari-web)-extension:\/\//;
+const SERVER_INFO = { name: "wmc-ide-mcp", version: "0.5.0" };
+const SERVER_INSTRUCTIONS =
+  "Tools control the ModelScope workspace web IDE open in this browser: files and a shell inside the workspace container. " +
+  "Paths are relative to the workspace working directory unless projectPath is provided.";
 
 const DEFAULT_CONFIG = {
-  relayUrl: "http://127.0.0.1:8790",
-  relayToken: "",
+  // When false (default) every browser extension may call this MCP server.
+  // When true only extension IDs listed in allowedCallers are accepted.
+  onlyAllowedCallers: false,
+  allowedCallers: [],
 };
 
 const state = {
-  config: { ...DEFAULT_CONFIG },
-  relay: { ok: false, error: "not polled yet" },
-  operator: { connected: false, lastPoll: 0, error: "", tabId: null },
-  content: null, // { href, title, ts } reported by workspace_content.js
+  config: { ...DEFAULT_CONFIG, allowedCallers: [] },
+  workspace: { connected: false, tabId: null, href: "", title: "", lastSeen: 0 },
   lastError: "",
   tabUrls: [],
-  ideBusy: false,
- };
+};
 
-let lastReport = 0;
+// --------------------------------------------------------------------------- //
+// config
+// --------------------------------------------------------------------------- //
 
-function publicState() {
-  return {
-    relay: { ...state.relay },
-    operator: { ...state.operator },
-    content: state.content ? { ...state.content } : null,
-    lastError: state.lastError,
-    tabUrls: [...state.tabUrls],
-    config: { ...state.config },
-  };
+function sanitizeCallers(input) {
+  let items = [];
+  if (Array.isArray(input)) items = input;
+  else if (typeof input === "string") items = input.split(/[\n,]+/);
+  const seen = new Set();
+  const out = [];
+  for (const raw of items) {
+    const id = String(raw == null ? "" : raw).trim();
+    if (!id || id === "*" || id.length > 256) continue;
+    if (!/^[A-Za-z0-9._@{}:-]+$/.test(id)) continue;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
 }
 
 async function loadConfig() {
   const stored = await api.storage.local.get("config");
-  state.config = { ...DEFAULT_CONFIG, ...(stored.config || {}) };
+  const cfg = (stored && stored.config) || {};
+  state.config = {
+    onlyAllowedCallers: cfg.onlyAllowedCallers === true,
+    allowedCallers: sanitizeCallers(cfg.allowedCallers),
+  };
 }
 
 async function saveConfig() {
   await api.storage.local.set({ config: state.config });
 }
 
-async function postResult(cfg, id, ok, payload) {
-  await fetch(cfg.relayUrl.replace(/\/$/, "") + "/ext/result", {
-    method: "POST",
-    headers: { "content-type": "application/json", "x-relay-token": cfg.relayToken },
-    body: JSON.stringify(ok ? { id, ok: true, result: payload } : { id, ok: false, error: String(payload) }),
+function publicState() {
+  return {
+    config: {
+      onlyAllowedCallers: state.config.onlyAllowedCallers,
+      allowedCallers: [...state.config.allowedCallers],
+    },
+    workspace: { ...state.workspace },
+    lastError: state.lastError,
+    tabUrls: [...state.tabUrls],
+    server: {
+      id: api.runtime.id,
+      name: SERVER_INFO.name,
+      version: SERVER_INFO.version,
+      protocolVersion: WmcMcp.LATEST_PROTOCOL_VERSION,
+      supportedProtocolVersions: WmcMcp.SUPPORTED_PROTOCOL_VERSIONS.slice(),
+      toolCount: WmcTools.tools.length,
+      transport: "browser-extension-messaging",
+    },
+  };
+}
+
+// --------------------------------------------------------------------------- //
+// workspace web IDE dispatch
+// --------------------------------------------------------------------------- //
+
+function withTimeout(promise, ms, label) {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms} ms`)), ms);
   });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-async function report(cfg) {
-  if (!cfg.relayToken) return;
-  lastReport = Date.now();
-  try {
-    await fetch(cfg.relayUrl.replace(/\/$/, "") + "/ext/hello", {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-relay-token": cfg.relayToken },
-      body: JSON.stringify({
-        origin: state.content ? state.content.href : "",
-        href: state.content ? state.content.href : "",
-        mode: "ide",
-        note: {
-          content: state.content,
-          lastError: state.lastError,
-          tabUrls: state.tabUrls,
-          relayOk: state.relay.ok,
-        },
-      }),
-    });
-  } catch {
-    /* relay unreachable; ideTick reports it */
-  }
+async function workspaceTabs() {
+  const tabs = await api.tabs.query({ url: "https://www.modelscope.cn/*" });
+  const candidates = (tabs || []).filter((tab) => (tab.url || "").startsWith(WORKSPACE_MATCH));
+  candidates.sort(
+    (a, b) => (b.active ? 1 : 0) - (a.active ? 1 : 0) || (b.lastAccessed || 0) - (a.lastAccessed || 0),
+  );
+  state.tabUrls = candidates.map((tab) => tab.url || "");
+  return candidates;
 }
 
-function workspaceTabs() {
-  return api.tabs.query({ url: "https://www.modelscope.cn/*" }).then((tabs) => {
-    const cands = tabs.filter((t) => (t.url || "").startsWith(WORKSPACE_MATCH));
-    cands.sort((a, b) => (b.active ? 1 : 0) - (a.active ? 1 : 0) || (b.lastAccessed || 0) - (a.lastAccessed || 0));
-    state.tabUrls = cands.map((t) => t.url || "");
-    return cands;
-  });
+function jobTimeoutMs(action, args) {
+  const seconds = Number(args && args.timeout) || 0;
+  if (action === "term_exec") return Math.max(25000, (seconds || 30) * 1000 + 15000);
+  if (seconds) return Math.max(20000, seconds * 1000 + 10000);
+  return 45000;
 }
 
-async function ideTick() {
-  const cfg = state.config;
-  if (!cfg.relayToken) {
-    state.relay = { ok: false, error: "relay token not set" };
-    state.operator.connected = false;
-    state.operator.error = "";
-    updateBadge();
+// Serialize workspace jobs: the page-side adapter captures terminal output
+// into a shared per-session buffer, so concurrent jobs must not interleave.
+let jobChain = Promise.resolve();
+function enqueueJob(task) {
+  const run = jobChain.then(task, task);
+  jobChain = run.then(
+    () => {},
+    () => {},
+  );
+  return run;
+}
+
+// A hidden browser tab is timer-throttled by Chromium (eventually to ~1/min),
+// and the web IDE's terminal data path stalls with it. Moving the workspace
+// tab into its own unfocused window keeps document.visibilityState "visible"
+// (the tab is the selected tab of a non-minimized window) while the agent UI
+// in another window keeps focus. Done once per hidden tab, lazily.
+let visibilityFixBusy = false;
+async function ensureWorkspaceVisible(tabs) {
+  if (visibilityFixBusy) return;
+  for (const tab of tabs) {
+    let answer = null;
+    try {
+      answer = await withTimeout(api.tabs.sendMessage(tab.id, { type: "ide_ping" }), 3000, "ide ping");
+    } catch {
+      continue;
+    }
+    if (!answer || !answer.ok) continue;
+    if (answer.visible) return;
+    visibilityFixBusy = true;
+    try {
+      if (api.windows && typeof api.windows.create === "function") {
+        await api.windows.create({ tabId: tab.id, focused: false });
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+    } catch {
+      /* best effort */
+    } finally {
+      visibilityFixBusy = false;
+    }
     return;
   }
-  if (state.ideBusy) return;
-  state.ideBusy = true;
-  let delay = 300;
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 26000);
-    let response;
+}
+
+async function execInWorkspace(action, args) {
+  const tabs = await workspaceTabs();
+  if (!tabs.length) {
+    state.workspace.connected = false;
+    throw new Error(
+      "workspace web IDE tab not found: open https://www.modelscope.cn/code/workspace and wait for the IDE to load",
+    );
+  }
+  await ensureWorkspaceVisible(tabs);
+  let lastError = null;
+  for (const tab of tabs) {
+    let answer;
     try {
-      response = await fetch(cfg.relayUrl.replace(/\/$/, "") + "/ext/next?timeout=20", {
-        headers: { "x-relay-token": cfg.relayToken },
-        signal: controller.signal,
-      });
+      answer = await withTimeout(
+        api.tabs.sendMessage(tab.id, { type: "ide_job", job: { action, args: args || {} } }),
+        jobTimeoutMs(action, args),
+        `workspace job ${action}`,
+      );
     } catch (error) {
-      state.relay = { ok: false, error: String(error && error.message ? error.message : error) };
-      state.operator.connected = false;
-      state.operator.error = state.relay.error;
-      state.lastError = state.relay.error;
-      delay = 2000;
-      return;
-    } finally {
-      clearTimeout(timer);
-    }
-
-    state.operator.lastPoll = Date.now();
-    if (response.status === 401) {
-      state.relay = { ok: false, error: "relay token rejected (401)" };
-      state.operator.connected = false;
-      state.operator.error = state.relay.error;
-      state.lastError = state.relay.error;
-      delay = 2000;
-      return;
-    }
-    if (!response.ok && response.status !== 204) {
-      state.relay = { ok: false, error: `relay HTTP ${response.status}` };
-      state.operator.connected = false;
-      state.operator.error = state.relay.error;
-      state.lastError = state.relay.error;
-      delay = 2000;
-      return;
-    }
-    state.relay = { ok: true, error: "" };
-    if (response.status === 204) {
-      state.operator.connected = true;
-      state.operator.error = "";
-      if (Date.now() - lastReport > 5000) {
-        await workspaceTabs().catch(() => []);
-        await report(cfg);
-      }
-      return;
-    }
-
-    const job = await response.json();
-    const tabs = await workspaceTabs();
-    if (!tabs.length) throw new Error("no workspace tab (open modelscope.cn/code/workspace)");
-
-    let answer = null;
-    let chosen = null;
-    let lastSendError = null;
-    for (const tab of tabs) {
-      try {
-        answer = await api.tabs.sendMessage(tab.id, { type: "ide_job", job });
-        if (answer) {
-          chosen = tab;
-          break;
-        }
-        lastSendError = new Error("tab returned no answer");
-      } catch (error) {
-        lastSendError = error;
-      }
+      lastError = error;
+      continue;
     }
     if (!answer) {
-      const detail = lastSendError && lastSendError.message ? lastSendError.message : "unknown";
-      throw new Error("workspace content script not ready: " + detail);
+      lastError = new Error("workspace content script returned no answer");
+      continue;
     }
+    state.workspace.connected = true;
+    state.workspace.tabId = tab.id;
+    state.workspace.lastSeen = Date.now();
     if (answer.ok === false) {
-      await postResult(cfg, job.id, false, answer.error || "operator error");
-    } else {
-      await postResult(cfg, job.id, true, answer.result);
+      throw new Error(answer.error || "workspace operator error");
     }
-    state.operator = { connected: true, lastPoll: Date.now(), error: "", tabId: chosen.id };
     state.lastError = "";
-  } catch (error) {
-    state.operator.connected = false;
-    state.operator.error = String(error && error.message ? error.message : error);
-    state.lastError = state.operator.error;
-    delay = 1000;
-  } finally {
-    state.ideBusy = false;
-    updateBadge();
-    if (state.lastError && Date.now() - lastReport > 5000) {
-      report(state.config).catch(() => {});
-    }
-    setTimeout(() => {
-      ideTick().catch(() => {});
-    }, delay);
+    return answer.result;
   }
+  state.workspace.connected = false;
+  const detail = lastError && lastError.message ? lastError.message : "no workspace tab";
+  state.lastError = detail;
+  throw new Error(`workspace web IDE is not reachable: ${detail}`);
 }
 
-function updateBadge() {
-  let text = "";
-  if (!state.relay.ok) text = "?";
-  else if (!state.operator.connected) text = "i";
-  api.action.setBadgeText({ text });
-  api.action.setBadgeBackgroundColor({ color: "#8d8d8d" });
-  api.action.setTitle({
-    title: `WMC Workspace Bridge (ide): ${state.operator.connected ? "workspace web IDE connected" : state.relay.ok ? "waiting for workspace web IDE" : state.relay.error}`,
-  });
+async function pingWorkspace() {
+  let tabs = [];
+  try {
+    tabs = await workspaceTabs();
+  } catch {
+    tabs = [];
+  }
+  for (const tab of tabs) {
+    try {
+      const answer = await withTimeout(api.tabs.sendMessage(tab.id, { type: "ide_ping" }), 4000, "ide ping");
+      if (answer && answer.ok) {
+        state.workspace = {
+          connected: true,
+          tabId: tab.id,
+          href: String(answer.href || tab.url || ""),
+          title: String(answer.title || ""),
+          lastSeen: Date.now(),
+        };
+        state.lastError = "";
+        return true;
+      }
+    } catch {
+      /* try next tab */
+    }
+  }
+  state.workspace.connected = false;
+  if (!tabs.length) state.workspace.tabId = null;
+  return false;
 }
 
-api.runtime.onInstalled.addListener(() => {
-  api.alarms.create("ide", { periodInMinutes: 0.5 });
-  loadConfig().then(() => {
-    ideTick().catch(() => {});
+// --------------------------------------------------------------------------- //
+// MCP server
+// --------------------------------------------------------------------------- //
+
+const mcpServer = WmcMcp.createServer({
+  tools: WmcTools.tools,
+  serverInfo: SERVER_INFO,
+  instructions: SERVER_INSTRUCTIONS,
+  callTool: (name, args) => enqueueJob(() => WmcTools.callTool(name, args, execInWorkspace)),
+});
+
+// --------------------------------------------------------------------------- //
+// external exposure: browser-extension messaging only
+// --------------------------------------------------------------------------- //
+
+function isExtensionSender(sender) {
+  if (!sender || typeof sender.id !== "string" || !sender.id) return false;
+  if (sender.id === api.runtime.id) return false; // ourselves, or a web page (Chrome sets the receiver id)
+  // Extension pages (including ones open in a tab, which also carry sender.tab)
+  // have an extension-scheme url/origin. Web pages and their content scripts
+  // report the page URL and are rejected here.
+  if (sender.url && !EXTENSION_ORIGIN_RE.test(sender.url)) return false;
+  if (sender.origin && !EXTENSION_ORIGIN_RE.test(sender.origin)) return false;
+  return true;
+}
+
+function isAuthorizedCaller(sender) {
+  if (!isExtensionSender(sender)) return false;
+  if (!state.config.onlyAllowedCallers) return true;
+  return state.config.allowedCallers.includes(sender.id);
+}
+
+function requestIdOf(message) {
+  if (message && typeof message === "object" && !Array.isArray(message) && message.id !== undefined) {
+    return message.id;
+  }
+  return null;
+}
+
+function unauthorizedResponse(message) {
+  return {
+    jsonrpc: "2.0",
+    id: requestIdOf(message),
+    error: {
+      code: WmcMcp.ERR.UNAUTHORIZED,
+      message: "Unauthorized caller: this extension does not accept MCP requests from the sender",
+    },
+  };
+}
+
+function internalErrorResponse(message, error) {
+  return {
+    jsonrpc: "2.0",
+    id: requestIdOf(message),
+    error: { code: WmcMcp.ERR.INTERNAL, message: String(error && error.message ? error.message : error) },
+  };
+}
+
+// One-shot request/response: other extension calls
+//   chrome.runtime.sendMessage(SERVER_EXTENSION_ID, jsonRpcMessage)
+// and receives the JSON-RPC response (null for notifications).
+api.runtime.onMessageExternal.addListener((message, sender, sendResponse) => {
+  if (!isAuthorizedCaller(sender)) {
+    sendResponse(unauthorizedResponse(message));
+    return false;
+  }
+  mcpServer
+    .handle(message)
+    .then((response) => sendResponse(response))
+    .catch((error) => sendResponse(internalErrorResponse(message, error)));
+  return true;
+});
+
+// Long-lived port: other extension calls
+//   const port = chrome.runtime.connect(SERVER_EXTENSION_ID);
+//   port.postMessage(jsonRpcMessage) -> port.onMessage receives the response.
+api.runtime.onConnectExternal.addListener((port) => {
+  if (!isAuthorizedCaller(port.sender)) {
+    try {
+      port.disconnect();
+    } catch {
+      /* already closed */
+    }
+    return;
+  }
+  let chain = Promise.resolve();
+  port.onMessage.addListener((message) => {
+    chain = chain
+      .then(() => mcpServer.handle(message))
+      .then((response) => {
+        try {
+          port.postMessage(response);
+        } catch {
+          /* port closed */
+        }
+      })
+      .catch((error) => {
+        try {
+          port.postMessage(internalErrorResponse(message, error));
+        } catch {
+          /* port closed */
+        }
+      });
   });
 });
 
-api.runtime.onStartup.addListener(() => {
-  api.alarms.create("ide", { periodInMinutes: 0.5 });
-  loadConfig().then(() => {
-    ideTick().catch(() => {});
-  });
-});
-
-api.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === "ide") ideTick().catch(() => {});
-});
+// --------------------------------------------------------------------------- //
+// internal messages (popup + workspace_content.js)
+// --------------------------------------------------------------------------- //
 
 api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   (async () => {
@@ -228,37 +358,46 @@ api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return;
       }
       if (message.type === "content_ready") {
-        state.content = { href: String(message.href || ""), title: String(message.title || ""), ts: Date.now() };
         state.lastError = "";
-        report(state.config).catch(() => {});
         sendResponse({ ok: true });
         return;
       }
       if (message.type === "get_state") {
+        await pingWorkspace();
         sendResponse({ ok: true, state: publicState() });
         return;
       }
       if (message.type === "set_config") {
-        state.config = { ...state.config, ...(message.config || {}) };
+        const cfg = (message && message.config) || {};
+        if (cfg.onlyAllowedCallers !== undefined) {
+          state.config.onlyAllowedCallers = cfg.onlyAllowedCallers === true;
+        }
+        if (cfg.allowedCallers !== undefined) {
+          state.config.allowedCallers = sanitizeCallers(cfg.allowedCallers);
+        }
         await saveConfig();
-        ideTick().catch(() => {});
         sendResponse({ ok: true, state: publicState() });
         return;
       }
       if (message.type === "refresh") {
-        ideTick().catch(() => {});
+        await pingWorkspace();
         sendResponse({ ok: true, state: publicState() });
         return;
       }
       sendResponse({ ok: false, error: "unknown message type" });
     } catch (error) {
-      sendResponse({ ok: false, error: String(error) });
+      sendResponse({ ok: false, error: String(error && error.message ? error.message : error) });
     }
   })();
   return true;
 });
 
-(async () => {
-  await loadConfig();
-  ideTick().catch(() => {});
-})();
+api.runtime.onInstalled.addListener(() => {
+  loadConfig().catch(() => {});
+});
+
+api.runtime.onStartup.addListener(() => {
+  loadConfig().catch(() => {});
+});
+
+loadConfig().catch(() => {});

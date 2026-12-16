@@ -1,14 +1,13 @@
 {
   "manifest_version": 3,
   "name": "WMC Workspace Bridge",
-  "version": "0.4.0",
-  "description": "IDE mode only: drives the web IDE embedded in modelscope.cn/code/workspace same-origin through a loopback relay. Never reads cookies.",
-  "permissions": ["storage", "alarms", "tabs"],
-  "host_permissions": [
-    "https://www.modelscope.cn/*",
-    "http://127.0.0.1/*",
-    "http://localhost/*"
-  ],
+  "version": "0.5.0",
+  "description": "In-browser IDE MCP server: exposes the ModelScope workspace web IDE to other browser extensions over extension messaging. No relay, no network, never reads cookies.",
+  "permissions": ["storage", "tabs"],
+  "host_permissions": ["https://www.modelscope.cn/*"],
+  "externally_connectable": {
+    "ids": ["*"]
+  },
   "background": { "service_worker": "background.js" },
   "content_scripts": [
     {
