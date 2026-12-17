@@ -5,7 +5,10 @@
   "description": "In-browser IDE MCP server: exposes the ModelScope workspace web IDE to other browser extensions over extension messaging. No relay, no network, never reads cookies.",
   "permissions": ["storage", "tabs"],
   "host_permissions": ["https://www.modelscope.cn/*"],
-  "background": { "scripts": ["mcp.js", "tools.js", "background.js"] },
+  "externally_connectable": {
+    "ids": ["*"]
+  },
+  "background": { "service_worker": "background.js" },
   "content_scripts": [
     {
       "matches": ["https://www.modelscope.cn/notebook/main.html*"],
@@ -26,11 +29,5 @@
     "default_popup": "popup.html",
     "default_icon": { "128": "icon128.png" }
   },
-  "icons": { "128": "icon128.png" },
-  "browser_specific_settings": {
-    "gecko": {
-      "id": "wmc-workspace-bridge@local",
-      "strict_min_version": "128.0"
-    }
-  }
+  "icons": { "128": "icon128.png" }
 }

@@ -205,7 +205,7 @@ function makeFakeFs(initial) {
   // ------------------------------------------------------------------ //
   // 1. manifests
   // ------------------------------------------------------------------ //
-  for (const name of ["manifest.json", "manifest.firefox.json"]) {
+  for (const name of ["manifest.json", "manifest.chrome.json"]) {
     const manifest = JSON.parse(fs.readFileSync(path.join(extDir, name), "utf8"));
     const perms = manifest.permissions || [];
     check(`${name}: no cookies permission`, !perms.includes("cookies"), perms);
@@ -233,14 +233,14 @@ function makeFakeFs(initial) {
     check(`${name}: no web page matches in externally_connectable`, !(manifest.externally_connectable && manifest.externally_connectable.matches), manifest.externally_connectable);
   }
   {
-    const chromeManifest = JSON.parse(fs.readFileSync(path.join(extDir, "manifest.json"), "utf8"));
+    const chromeManifest = JSON.parse(fs.readFileSync(path.join(extDir, "manifest.chrome.json"), "utf8"));
     check(
       "chrome manifest: externally_connectable ids '*' (extensions only)",
       chromeManifest.externally_connectable && JSON.stringify(chromeManifest.externally_connectable.ids) === JSON.stringify(["*"]),
       chromeManifest.externally_connectable,
     );
     check("chrome manifest: service_worker background.js", chromeManifest.background && chromeManifest.background.service_worker === "background.js", chromeManifest.background);
-    const firefoxManifest = JSON.parse(fs.readFileSync(path.join(extDir, "manifest.firefox.json"), "utf8"));
+    const firefoxManifest = JSON.parse(fs.readFileSync(path.join(extDir, "manifest.json"), "utf8"));
     check(
       "firefox manifest: background scripts load mcp, tools, background in order",
       firefoxManifest.background && JSON.stringify(firefoxManifest.background.scripts) === JSON.stringify(["mcp.js", "tools.js", "background.js"]),

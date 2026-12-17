@@ -34,8 +34,8 @@ to the gateway domain, and never calls `fetch` / `WebSocket`.
 ## Quick start
 
 1. **Load the extension.**
-   - Chrome/Chromium: `chrome://extensions` → Developer mode → *Load unpacked* → select `extension/`.
-   - Firefox (128+): load a copy whose `manifest.json` is `manifest.firefox.json` — see [Firefox](#firefox).
+   - Firefox (128+): `about:debugging#/runtime/this-firefox` → *Load Temporary Add-on…* → select `extension/manifest.json` — see [Firefox](#firefox).
+   - Chrome/Chromium: load a copy whose `manifest.json` is `manifest.chrome.json` — see [Chrome](#chrome).
 
 2. **Open the workspace.** Go to `https://www.modelscope.cn/code/workspace`
    with your instance running and keep the tab open until the web IDE has
@@ -64,11 +64,15 @@ That is the whole setup. No relay, no token, no port, no config file.
 ## Firefox
 
 Firefox loads MV3 extensions with an **event page** (`background.scripts`), not
-a Chrome service worker. `extension/manifest.firefox.json` is the complete
-Firefox manifest: background scripts `mcp.js`, `tools.js`, `background.js` in
-that order, extension ID `wmc-workspace-bridge@local`, and
+a Chrome service worker. `extension/manifest.json` is the default Firefox
+manifest: background scripts `mcp.js`, `tools.js`, `background.js` in that
+order, extension ID `wmc-workspace-bridge@local`, and
 `strict_min_version: "128.0"` (Firefox 128+ is required for
-`content_scripts[].world: "MAIN"`).
+`content_scripts[].world: "MAIN"`). Load `extension/` directly:
+
+1. Open `about:debugging#/runtime/this-firefox`.
+2. Click *Load Temporary Add-on…* and select `extension/manifest.json`.
+3. Temporary add-ons stay loaded until Firefox restarts.
 
 If Firefox reports
 
@@ -77,31 +81,31 @@ Reading manifest: Error processing background.service_worker:
 background.service_worker is currently disabled. Add background.scripts.
 ```
 
-you loaded `extension/manifest.json` (the Chrome manifest); the extension is
-not broken. Firefox — including 153 ESR — does not run MV3
-`background.service_worker`. Use the Firefox manifest instead.
+you loaded the Chrome manifest (`extension/manifest.chrome.json`); the
+extension is not broken. Firefox — including 153 ESR — does not run MV3
+`background.service_worker`. Use `extension/manifest.json` instead.
 
-The cleanest way is to stage a temporary copy without touching the Chrome
-manifest:
-
-```bash
-rm -rf /tmp/wmc-workspace-bridge-firefox
-cp -r extension /tmp/wmc-workspace-bridge-firefox
-cp extension/manifest.firefox.json /tmp/wmc-workspace-bridge-firefox/manifest.json
-```
-
-Then open `about:debugging#/runtime/this-firefox` → *Load Temporary Add-on…* →
-select `/tmp/wmc-workspace-bridge-firefox/manifest.json`. The extension ID is
-`wmc-workspace-bridge@local`; temporary add-ons stay loaded until Firefox
-restarts.
-
-Alternatively, copy `extension/manifest.firefox.json` over
-`extension/manifest.json`, load `extension/`, and restore the Chrome manifest
-afterwards.
-
-`npx web-ext lint` on the Firefox manifest reports 0 errors. (Its
+`npx web-ext lint --source-dir extension` reports 0 errors. (Its
 `data_collection_permissions` warning only applies to AMO submissions and is
 not needed for temporary loading.)
+
+## Chrome
+
+`extension/manifest.json` is the Firefox manifest, so loading `extension/`
+directly in Chrome would fail on `background.scripts`. The Chrome manifest is
+`extension/manifest.chrome.json` (service worker background and
+`externally_connectable`). Stage a copy:
+
+```bash
+rm -rf /tmp/wmc-workspace-bridge-chrome
+cp -r extension /tmp/wmc-workspace-bridge-chrome
+cp extension/manifest.chrome.json /tmp/wmc-workspace-bridge-chrome/manifest.json
+```
+
+Then open `chrome://extensions` → Developer mode → *Load unpacked* → select
+`/tmp/wmc-workspace-bridge-chrome`. Alternatively copy
+`extension/manifest.chrome.json` over `extension/manifest.json`, load
+`extension/`, and restore the Firefox manifest afterwards.
 
 ## MCP transport: browser-extension messaging only
 
