@@ -80,6 +80,361 @@
     }
   }
 
+  // ------------------------------------------------------------------ //
+  // IDE workspace root
+  // ------------------------------------------------------------------ //
+  //
+  // The web IDE's integrated terminal starts in the container's default
+  // working directory (commonly /mnt/workspace), which is not necessarily the
+  // folder currently opened in the IDE. IDE MCP semantics resolve relative
+  // paths and commands against the project/workspace root, so discover that
+  // root from the workbench services (falling back to page state) and anchor
+  // every bridge command there.
+
+  const workspaceRootState = {
+    checkedAt: 0,
+    root: null,
+    source: "",
+    candidates: [],
+  };
+  const WORKSPACE_ROOT_TTL_MS = 15000;
+
+  function normalizeAbsPath(value) {
+    if (typeof value !== "string") return null;
+    let text = value.trim();
+    if (!text || text.length > 4096) return null;
+    if (/^file:\/\//i.test(text)) {
+      try {
+        text = decodeURIComponent(new URL(text).pathname);
+      } catch {
+        return null;
+      }
+    }
+    if (text[0] !== "/" || /[\u0000\r\n]/.test(text)) return null;
+    text = text.replace(/\/+$/, "");
+    if (!text || text === "/") return null;
+    return text;
+  }
+
+  function collectAbsPaths(value, out, depth, seen) {
+    if (value == null || out.length >= 16 || depth < 0) return;
+    if (typeof value === "string") {
+      const candidate = normalizeAbsPath(value);
+      if (candidate && !out.includes(candidate)) out.push(candidate);
+      return;
+    }
+    if (typeof value !== "object") return;
+    if (seen.has(value)) return;
+    seen.add(value);
+    if (Array.isArray(value)) {
+      for (const item of value.slice(0, 6)) collectAbsPaths(item, out, depth - 1, seen);
+      return;
+    }
+    let keys = [];
+    try {
+      keys = Object.keys(value);
+    } catch {
+      return;
+    }
+    const wanted = keys.filter(
+      (key) =>
+        /^(fsPath|path|uri|root|rootPath|rootUri|rootDir|workspace|workspaceRoot|workspacePath|workspaceUri|workspaceDir|workspaceFolders|projectPath|projectRoot|projectDir|folder|folderPath|folderUri|folders|cwd|directory|dir)$/i.test(key) ||
+        /^(root|workspace|folder|project|dir)[A-Z_][A-Za-z0-9_]*(Path|Root|Uri|Dir|Folder|Workspace)$/i.test(key),
+    );
+    for (const key of wanted.slice(0, 20)) {
+      let child;
+      try {
+        child = value[key];
+      } catch {
+        continue;
+      }
+      if (typeof child === "function") continue;
+      collectAbsPaths(child, out, depth - 1, seen);
+    }
+  }
+
+  function propOf(obj, key) {
+    try {
+      return obj == null ? undefined : obj[key];
+    } catch {
+      return undefined;
+    }
+  }
+
+  // VS Code-style workbench workspace folders: the real project root is
+  // folder.uri.path for vscode-remote (vscode-remote://<host>/mnt/workspace or
+  // another folder path) or file URIs. Virtual storage schemes such as
+  // modelscope-notebook-workspace-storage are not container paths.
+  function folderUriRoot(uri) {
+    if (!uri || typeof uri !== "object") return null;
+    const scheme = String(propOf(uri, "scheme") || "").toLowerCase();
+    if (scheme && scheme !== "file" && scheme !== "vscode-remote") return null;
+    const raw = propOf(uri, "path") != null ? propOf(uri, "path") : propOf(uri, "fsPath");
+    return normalizeAbsPath(raw);
+  }
+
+  function workspaceFolderRoots(svc) {
+    const out = [];
+    let workspace = null;
+    try {
+      workspace = typeof svc.getWorkspace === "function" ? svc.getWorkspace() : propOf(svc, "workspace");
+    } catch {
+      return out;
+    }
+    if (!workspace) return out;
+    const folders = Array.isArray(workspace)
+      ? workspace
+      : Array.isArray(propOf(workspace, "folders"))
+        ? propOf(workspace, "folders")
+        : Array.isArray(propOf(workspace, "_folders"))
+          ? propOf(workspace, "_folders")
+          : [];
+    for (const folder of folders.slice(0, 8)) {
+      const uri = propOf(folder, "uri");
+      let root = uri ? folderUriRoot(uri) : normalizeAbsPath(propOf(folder, "rootPath") || propOf(folder, "path"));
+      if (root && !out.includes(root)) out.push(root);
+    }
+    return out;
+  }
+
+  async function serviceRootPaths(svc) {
+    const out = [];
+    const seen = new Set();
+    const push = (value, depth) => {
+      const found = [];
+      collectAbsPaths(value, found, depth == null ? 2 : depth, new Set());
+      for (const p of found) {
+        if (!seen.has(p)) {
+          seen.add(p);
+          out.push(p);
+        }
+      }
+    };
+    const getterNames = [
+      "getWorkspaceRoot",
+      "getWorkspaceRootPath",
+      "getRootPath",
+      "getWorkspacePath",
+      "getCurrentWorkspaceRoot",
+      "getProjectPath",
+    ];
+    for (const name of getterNames) {
+      const fn = propOf(svc, name);
+      if (typeof fn !== "function") continue;
+      try {
+        const result = await withTimeout(Promise.resolve(fn.call(svc)), 800);
+        push(result, 2);
+      } catch {
+        /* ignore */
+      }
+    }
+    const directKeys = [
+      "rootPath",
+      "workspaceRoot",
+      "workspacePath",
+      "projectPath",
+      "rootUri",
+      "workspaceUri",
+    ];
+    for (const key of directKeys) push(propOf(svc, key), 2);
+    const containerKeys = [
+      "workspace",
+      "currentWorkspace",
+      "workspaceInfo",
+      "folder",
+      "currentFolder",
+      "rootFolder",
+      "project",
+      "context",
+    ];
+    for (const key of containerKeys) push(propOf(svc, key), 2);
+    const moreGetters = [
+      "getWorkspace",
+      "getWorkspaceFolders",
+      "getFolders",
+      "getRoot",
+      "getCurrentWorkspace",
+      "getCurrentFolder",
+    ];
+    for (const name of moreGetters) {
+      const fn = propOf(svc, name);
+      if (typeof fn !== "function") continue;
+      try {
+        push(await withTimeout(Promise.resolve(fn.call(svc)), 800), 2);
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
+      for (const key of Object.keys(svc).slice(0, 200)) {
+        if (!/root|workspace|folder|project|dir|path|uri/i.test(key)) continue;
+        const value = propOf(svc, key);
+        if (typeof value !== "function") push(value, 1);
+      }
+    } catch {
+      /* ignore */
+    }
+    return out;
+  }
+
+  function serviceIdsOf(ctx) {
+    const raw = ctx && ctx.services && ctx.services.serviceIds;
+    if (!raw) return [];
+    try {
+      if (typeof raw.keys === "function") return Array.from(raw.keys()).map(String);
+      if (Array.isArray(raw)) return raw.map(String);
+      if (typeof raw === "object") return Object.keys(raw);
+    } catch {
+      /* ignore */
+    }
+    return [];
+  }
+
+  function urlPathCandidates() {
+    const out = [];
+    for (const [label, target] of [
+      ["window", window],
+      ["parent", window.parent],
+      ["top", window.top],
+    ]) {
+      try {
+        const url = new URL(target.location.href);
+        for (const [key, value] of url.searchParams) {
+          if (/path|workspace|folder|root|project|dir/i.test(key)) {
+            const p = normalizeAbsPath(value);
+            if (p) out.push({ path: p, source: `url:${label}:${key}` });
+          }
+        }
+        const queryAt = url.hash.indexOf("?");
+        if (queryAt >= 0) {
+          for (const [key, value] of new URLSearchParams(url.hash.slice(queryAt + 1))) {
+            if (/path|workspace|folder|root|project|dir/i.test(key)) {
+              const p = normalizeAbsPath(value);
+              if (p) out.push({ path: p, source: `urlhash:${label}:${key}` });
+            }
+          }
+        }
+      } catch {
+        /* cross-origin or invalid URL */
+      }
+    }
+    return out;
+  }
+
+  function storagePathCandidates() {
+    const out = [];
+    try {
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const key = localStorage.key(i) || "";
+        if (key.length > 200 || !/workspace|project|folder|root|path|dir/i.test(key)) continue;
+        const value = localStorage.getItem(key);
+        if (!value || value.length > 8192) continue;
+        let parsed = value;
+        try {
+          parsed = JSON.parse(value);
+        } catch {
+          /* plain string */
+        }
+        const paths = [];
+        collectAbsPaths(parsed, paths, 2, new Set());
+        for (const p of paths) out.push({ path: p, source: `localStorage:${key}` });
+      }
+    } catch {
+      /* storage unavailable */
+    }
+    return out;
+  }
+
+  async function detectWorkspaceRoot(ctx) {
+    const candidates = [];
+    const seen = new Set();
+    const add = (path, source) => {
+      const p = normalizeAbsPath(path);
+      if (!p || seen.has(p)) return;
+      seen.add(p);
+      candidates.push({ path: p, source });
+    };
+    const addAll = (paths, source) => {
+      for (const p of paths || []) add(p, source);
+    };
+
+    const ids = serviceIdsOf(ctx);
+    const wanted = [];
+    const pushWant = (id) => {
+      if (id && !wanted.includes(id)) wanted.push(id);
+    };
+    for (const id of ids) {
+      if (/workspace|folder|project/i.test(id)) pushWant(id);
+    }
+    for (const id of [
+      "contextService",
+      "workspaceContextService",
+      "workspaceService",
+      "workspaceManagerService",
+      "projectService",
+      "folderService",
+    ]) {
+      if (!ids.length || ids.includes(id)) pushWant(id);
+    }
+    for (const id of wanted.slice(0, 12)) {
+      let svc = null;
+      try {
+        svc = await withTimeout(coreService(ctx, id), 1000);
+      } catch {
+        svc = null;
+      }
+      if (!svc) continue;
+      addAll(workspaceFolderRoots(svc), `service:${id}.workspaceFolders`);
+      addAll(await serviceRootPaths(svc), `service:${id}`);
+    }
+
+    if (!candidates.length) {
+      for (const key of [
+        "workspace",
+        "workspaceService",
+        "workspaceInfo",
+        "rootPath",
+        "workspacePath",
+        "projectPath",
+        "workspaceRoot",
+        "project",
+        "context",
+      ]) {
+        const value = propOf(ctx.wb, key);
+        if (value === undefined) continue;
+        const paths = [];
+        collectAbsPaths(value, paths, 2, new Set());
+        addAll(paths, `workbench.${key}`);
+      }
+    }
+    if (!candidates.length) {
+      for (const value of [window.__hermes, ctx.services]) {
+        const paths = [];
+        collectAbsPaths(value, paths, 1, new Set());
+        addAll(paths, "hermes");
+      }
+    }
+    for (const item of urlPathCandidates()) add(item.path, item.source);
+    if (!candidates.length) {
+      for (const item of storagePathCandidates()) add(item.path, item.source);
+    }
+
+    return { root: candidates.length ? candidates[0].path : null, candidates };
+  }
+
+  async function resolveWorkspaceRoot(ctx, force) {
+    const now = Date.now();
+    if (!force && workspaceRootState.checkedAt && now - workspaceRootState.checkedAt < WORKSPACE_ROOT_TTL_MS) {
+      return workspaceRootState.root;
+    }
+    const detected = await detectWorkspaceRoot(ctx);
+    workspaceRootState.checkedAt = now;
+    workspaceRootState.root = detected.root;
+    workspaceRootState.source = detected.candidates.length ? detected.candidates[0].source : "";
+    workspaceRootState.candidates = detected.candidates;
+    return workspaceRootState.root;
+  }
+
   const terminals = new Map(); // session id -> { inst, buffer, attached, ready }
   let sessionSeq = 0;
 
@@ -145,7 +500,10 @@
   async function createInstance(ctx, ts) {
     try {
       if (ts.whenConnected && typeof ts.whenConnected.then === "function") {
-        await withTimeout(ts.whenConnected, 3000);
+        // The remote terminal backend can connect several seconds after the
+        // workbench UI is ready; wait for it before trying to create the
+        // bridge terminal.
+        await withTimeout(ts.whenConnected, 12000);
       }
     } catch {
       /* ignore */
@@ -354,7 +712,10 @@
     const ts = await resolveTerminalService(ctx);
     const { id, rec } = await ensureSession(ctx, ts, args.session_id);
     const timeoutMs = (Number(timeoutOverride || args.timeout || 30) || 30) * 1000;
-    const res = await execInRec(rec, String(args.command || ""), timeoutMs);
+    const root = await resolveWorkspaceRoot(ctx);
+    const command = String(args.command || "");
+    const anchored = root ? `cd ${shellQuote(root)} || exit 1; ${command}` : command;
+    const res = await execInRec(rec, anchored, timeoutMs);
     return {
       session_id: id,
       output: res.output || "",
@@ -802,6 +1163,29 @@ print(json.dumps({"matches": matches, "truncated": truncated}, ensure_ascii=Fals
     };
   }
 
+  // The workspace page's own activity tracker listens for trusted-like DOM
+  // interactions on the notebook body (click / keydown / mousewheel) and posts
+  // an active_time beat to /api/v1/notebooks/activelog. Dispatching these
+  // synthetic events keeps the 1-hour inactivity shutdown away without the
+  // extension making any network request itself.
+  function keepalive() {
+    const body = document.body;
+    if (!body) return { keepalive: false, error: "no document body" };
+    const events = [
+      new MouseEvent("click", { bubbles: true, cancelable: true, view: window, clientX: 20, clientY: 20 }),
+      new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Shift", code: "ShiftLeft" }),
+      new WheelEvent("mousewheel", { bubbles: true, cancelable: true, deltaY: 1 }),
+    ];
+    for (const event of events) {
+      try {
+        body.dispatchEvent(event);
+      } catch {
+        /* ignore individual event errors */
+      }
+    }
+    return { keepalive: true, ts: Date.now() };
+  }
+
   async function probe() {
     const info = {
       href: location.href,
@@ -818,6 +1202,19 @@ print(json.dumps({"matches": matches, "truncated": truncated}, ensure_ascii=Fals
       if (rawIds && typeof rawIds.keys === "function") ids = Array.from(rawIds.keys());
       else if (rawIds && typeof rawIds === "object") ids = Object.keys(rawIds);
       info.serviceIdCount = ids.length;
+      // Prefer workspaceFolderRoots order: contextService is the
+      // VS Code IWorkspaceContextService (folders[].uri.path).
+      info.workspaceServiceIds = ids.filter((id) => /workspace|folder|project|contextService/i.test(String(id)));
+      try {
+        const root = await resolveWorkspaceRoot(ctx, true);
+        info.workspaceRoot = {
+          root,
+          source: workspaceRootState.source,
+          candidates: workspaceRootState.candidates.slice(0, 8),
+        };
+      } catch (err) {
+        info.workspaceRoot = { error: String(err && err.message ? err.message : err) };
+      }
 
       async function inspect(name) {
         try {
@@ -929,6 +1326,8 @@ print(json.dumps({"matches": matches, "truncated": truncated}, ensure_ascii=Fals
         return fileSearchText(args);
       case "snapshot":
         return snapshot();
+      case "keepalive":
+        return keepalive();
       default:
         throw new Error("unknown action: " + action);
     }

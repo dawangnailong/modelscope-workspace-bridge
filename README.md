@@ -35,13 +35,73 @@ to the gateway domain, and never calls `fetch` / `WebSocket`.
 
 1. **Load the extension.**
    - Chrome/Chromium: `chrome://extensions` → Developer mode → *Load unpacked* → select `extension/`.
-   - Firefox: copy `extension/manifest.firefox.json` over `extension/manifest.json`, load the directory as a temporary add-on, then restore the Chrome manifest.
+   - Firefox (128+): load a copy whose `manifest.json` is `manifest.firefox.json` — see [Firefox](#firefox).
 
 2. **Open the workspace.** Go to `https://www.modelscope.cn/code/workspace`
    with your instance running and keep the tab open until the web IDE has
    loaded. The popup shows *Workspace Web IDE 已连接 · MCP 就绪*.
 
 That is the whole setup. No relay, no token, no port, no config file.
+
+## Keepalive and duration
+
+- **Manual keepalive.** The popup button *保活（模拟活动）* sends one synthetic
+  `click` / `keydown` / `mousewheel` burst into the notebook iframe body. The
+  ModelScope workspace page's own activity tracker picks these DOM events up and
+  posts its normal `active_time` heartbeat to `/api/v1/notebooks/activelog`
+  (the extension itself still makes no network request). Click it before the
+  1-hour inactivity shutdown window; it does **not** change `RemainingTime`.
+- **Instance duration.** The free CPU instance has `MaxRunDuration: 14400`
+  (4 hours per start) and `RemainingTime` is a live countdown; terminal
+  activity or the keepalive button does not reset it, and the web UI exposes
+  no renew endpoint. Continuing means stopping and starting the instance from
+  *我的 Notebook* (data in `/mnt/workspace` persists). The stop request is a
+  `PUT /api/v1/notebooks/stop` with `{"Channel":"dsw","AcceleratorType":"CPU"}`,
+  but starting a free instance (`POST /api/v1/notebooks`) goes through
+  ModelScope's Aliyun CAPTCHA (`CaptchaVerify`) flow in the MyNotebook UI, so
+  unattended automatic restart is not implemented.
+
+## Firefox
+
+Firefox loads MV3 extensions with an **event page** (`background.scripts`), not
+a Chrome service worker. `extension/manifest.firefox.json` is the complete
+Firefox manifest: background scripts `mcp.js`, `tools.js`, `background.js` in
+that order, extension ID `wmc-workspace-bridge@local`, and
+`strict_min_version: "128.0"` (Firefox 128+ is required for
+`content_scripts[].world: "MAIN"`).
+
+If Firefox reports
+
+```text
+Reading manifest: Error processing background.service_worker:
+background.service_worker is currently disabled. Add background.scripts.
+```
+
+you loaded `extension/manifest.json` (the Chrome manifest); the extension is
+not broken. Firefox — including 153 ESR — does not run MV3
+`background.service_worker`. Use the Firefox manifest instead.
+
+The cleanest way is to stage a temporary copy without touching the Chrome
+manifest:
+
+```bash
+rm -rf /tmp/wmc-workspace-bridge-firefox
+cp -r extension /tmp/wmc-workspace-bridge-firefox
+cp extension/manifest.firefox.json /tmp/wmc-workspace-bridge-firefox/manifest.json
+```
+
+Then open `about:debugging#/runtime/this-firefox` → *Load Temporary Add-on…* →
+select `/tmp/wmc-workspace-bridge-firefox/manifest.json`. The extension ID is
+`wmc-workspace-bridge@local`; temporary add-ons stay loaded until Firefox
+restarts.
+
+Alternatively, copy `extension/manifest.firefox.json` over
+`extension/manifest.json`, load `extension/`, and restore the Chrome manifest
+afterwards.
+
+`npx web-ext lint` on the Firefox manifest reports 0 errors. (Its
+`data_collection_permissions` warning only applies to AMO submissions and is
+not needed for temporary loading.)
 
 ## MCP transport: browser-extension messaging only
 
@@ -156,10 +216,12 @@ The terminal tool follows the behavior of JetBrains' `execute_terminal_command`
 
 - **Each call is a fresh process.** No shell state persists across calls:
   `cd`, `export`, shell variables, aliases or `set -o` options from one command
-  do not affect the next one. The working directory is the workspace root
-  (or `projectPath` when given), and the environment comes from the workspace
-  terminal's environment (the equivalent of the IDE's terminal settings),
-  inherited by every command.
+  do not affect the next one. The working directory is the **IDE workspace
+  root** (the folder currently open in the IDE, discovered from the workbench
+  services; not the integrated terminal's default cwd such as
+  `/mnt/workspace`), or `projectPath` when given, and the environment comes
+  from the workspace terminal's environment (the equivalent of the IDE's
+  terminal settings), inherited by every command.
 - **`executeInShell` defaults to `false`.** The command line is split into
   arguments and started directly (`execvp`), with no shell interpretation:
   pipes, `&&`, redirections, globbing and `$VAR` are passed as literal
@@ -192,8 +254,11 @@ The terminal tool follows the behavior of JetBrains' `execute_terminal_command`
   (eventually to about once per minute), which stalls the web IDE's own
   terminal data path. When a tool call finds the workspace tab hidden,
   `background.js` moves that tab into its own unfocused window first, so the
-  web IDE stays `visible` while the agent UI keeps focus. The popup's *打开
-  Workspace* button also opens the workspace in its own window.
+  web IDE stays `visible` while the agent UI keeps focus. This happens at most
+  once per hidden episode for a tab: if the new window is still reported
+  hidden (for example because it is fully occluded behind another window), the
+  bridge does not keep spawning new windows on later tool calls. The popup's
+  *打开 Workspace* button also opens the workspace in its own window.
 - **Truncation.** `maxLinesCount` default is 1000, `truncateMode` default is
   `START`; `START` keeps the first lines and appends
   `<<<...content truncated...>>>`, `END` keeps the last lines, `MIDDLE` keeps
@@ -205,6 +270,18 @@ The terminal tool follows the behavior of JetBrains' `execute_terminal_command`
 
 ## How the workspace side works
 
+- **Workspace root.** Relative paths and commands are anchored at the folder
+  currently open in the web IDE, matching IDE MCP semantics. The IDE's
+  integrated terminal starts in the container's default directory (commonly
+  `/mnt/workspace`), which is not necessarily that folder, so
+  `workspace_inject.js` resolves the root from the workbench's VS Code-style
+  workspace context (`contextService.getWorkspace().folders[].uri`, using the
+  path of `vscode-remote://<host><path>` or `file:` URIs; virtual storage
+  schemes are ignored, as are other workspace-ish services' root properties and
+  URL/localStorage fallbacks) and prepends `cd <root>` to bridge commands. If
+  no root can be discovered, the terminal's cwd is used. The `probe` action
+  reports the detected `workspaceRoot` with its source and candidate list for
+  diagnostics.
 - `extension/workspace_inject.js` (MAIN world) resolves the workbench's core
   services (`terminalService`, `commandService`) via
   `window.__hermes.workbench.getCoreService(() => "<serviceId>")`, creates a

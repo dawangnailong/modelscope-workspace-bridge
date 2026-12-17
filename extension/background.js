@@ -25,7 +25,7 @@ const EXTENSION_ORIGIN_RE = /^(chrome|moz|safari-web)-extension:\/\//;
 const SERVER_INFO = { name: "wmc-ide-mcp", version: "0.5.0" };
 const SERVER_INSTRUCTIONS =
   "Tools control the ModelScope workspace web IDE open in this browser: files and a shell inside the workspace container. " +
-  "Paths are relative to the workspace working directory unless projectPath is provided.";
+  "Paths are relative to the IDE workspace root (the folder open in the IDE) unless projectPath is provided.";
 
 const DEFAULT_CONFIG = {
   // When false (default) every browser extension may call this MCP server.
@@ -141,8 +141,11 @@ function enqueueJob(task) {
 // and the web IDE's terminal data path stalls with it. Moving the workspace
 // tab into its own unfocused window keeps document.visibilityState "visible"
 // (the tab is the selected tab of a non-minimized window) while the agent UI
-// in another window keeps focus. Done once per hidden tab, lazily.
+// in another window keeps focus. Done at most once per hidden episode: if the
+// new window is still reported hidden (e.g. occluded behind another window),
+// don't keep spawning windows on every tool call.
 let visibilityFixBusy = false;
+const visibilityMovedTabs = new Set();
 async function ensureWorkspaceVisible(tabs) {
   if (visibilityFixBusy) return;
   for (const tab of tabs) {
@@ -153,11 +156,16 @@ async function ensureWorkspaceVisible(tabs) {
       continue;
     }
     if (!answer || !answer.ok) continue;
-    if (answer.visible) return;
+    if (answer.visible) {
+      visibilityMovedTabs.delete(tab.id);
+      return;
+    }
+    if (visibilityMovedTabs.has(tab.id)) continue;
     visibilityFixBusy = true;
     try {
       if (api.windows && typeof api.windows.create === "function") {
         await api.windows.create({ tabId: tab.id, focused: false });
+        visibilityMovedTabs.add(tab.id);
         await new Promise((resolve) => setTimeout(resolve, 250));
       }
     } catch {
@@ -382,6 +390,11 @@ api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (message.type === "refresh") {
         await pingWorkspace();
         sendResponse({ ok: true, state: publicState() });
+        return;
+      }
+      if (message.type === "keepalive") {
+        const result = await execInWorkspace("keepalive", {});
+        sendResponse({ ok: true, result, state: publicState() });
         return;
       }
       sendResponse({ ok: false, error: "unknown message type" });

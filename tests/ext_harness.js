@@ -19,6 +19,7 @@ const store = { config: undefined };
 const sentToTab = [];
 const windowsCreated = [];
 let pingVisible = true;
+let moveRevealsTab = true;
 let tabHandler = async (job) => ({ ok: false, error: "unhandled action " + job.action });
 const TABS = [
   {
@@ -57,7 +58,7 @@ global.chrome = {
   windows: {
     create: async (opts) => {
       windowsCreated.push(opts);
-      pingVisible = true;
+      if (moveRevealsTab) pingVisible = true;
       return { id: 1 };
     },
   },
@@ -278,7 +279,38 @@ function makeFakeFs(initial) {
     windowsCreated.length === 1 && windowsCreated[0].tabId === 42 && windowsCreated[0].focused === false && visResp && visResp.result && !visResp.result.isError && pingVisible === true,
     JSON.stringify({ windowsCreated, visResp }),
   );
+  // Visible ping clears the moved marker; a tab that then stays hidden after
+  // one move must not spawn another window per call.
   pingVisible = true;
+  await callExternal(rpc(190, "tools/call", { name: "read_file", arguments: { file_path: "vis.txt" } }));
+  windowsCreated.length = 0;
+  pingVisible = false;
+  moveRevealsTab = false;
+  const stillHidden1 = await callExternal(rpc(191, "tools/call", { name: "read_file", arguments: { file_path: "vis.txt" } }));
+  const stillHidden2 = await callExternal(rpc(192, "tools/call", { name: "read_file", arguments: { file_path: "vis.txt" } }));
+  check(
+    "hidden tab is moved at most once until it becomes visible",
+    windowsCreated.length === 1 && stillHidden1 && stillHidden1.result && !stillHidden1.result.isError && stillHidden2 && stillHidden2.result && !stillHidden2.result.isError,
+    JSON.stringify({ windowsCreated, stillHidden1, stillHidden2 }),
+  );
+  pingVisible = true;
+  moveRevealsTab = true;
+  tabHandler = async () => ({ ok: false, error: "unhandled action" });
+
+  let keepaliveJobs = 0;
+  tabHandler = async (job) => {
+    if (job.action === "keepalive") {
+      keepaliveJobs += 1;
+      return { ok: true, result: { keepalive: true, ts: 123 } };
+    }
+    return { ok: false, error: "unexpected action " + job.action };
+  };
+  const keepaliveResp = await sendInternal({ type: "keepalive" });
+  check(
+    "keepalive internal message dispatches page keepalive action",
+    keepaliveResp && keepaliveResp.ok && keepaliveResp.result && keepaliveResp.result.keepalive === true && keepaliveJobs === 1 && keepaliveResp.state && keepaliveResp.state.workspace,
+    JSON.stringify(keepaliveResp),
+  );
   tabHandler = async () => ({ ok: false, error: "unhandled action" });
 
   const init = await callExternal(

@@ -71,6 +71,21 @@ $("save").addEventListener("click", () => {
 
 $("refresh").addEventListener("click", () => send({ type: "refresh" }));
 
+$("keepalive").addEventListener("click", async () => {
+  const hint = $("actionHint");
+  try {
+    const response = await api.runtime.sendMessage({ type: "keepalive" });
+    if (response && response.ok) {
+      if (response.state) render(response.state);
+      hint.textContent = "已发送保活活动信号（" + new Date().toLocaleTimeString() + "）";
+    } else {
+      hint.textContent = "保活失败：" + ((response && response.error) || "未知错误");
+    }
+  } catch (error) {
+    hint.textContent = "保活失败：" + String(error && error.message ? error.message : error);
+  }
+});
+
 $("copyId").addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText(api.runtime.id);

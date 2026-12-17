@@ -38,7 +38,7 @@
   const PROJECT_PATH_SCHEMA = {
     type: "string",
     description:
-      "Path to the project root inside the workspace container. Optional; when omitted, paths are relative to the workspace working directory.",
+      "Path to the project root inside the workspace container. Optional; when omitted, paths are relative to the IDE workspace root (the folder open in the workspace IDE).",
   };
 
   function shellQuote(value) {

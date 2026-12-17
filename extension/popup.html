@@ -67,11 +67,16 @@
       <button id="copyId">复制扩展 ID</button>
       <button id="openWorkspace">打开 Workspace</button>
     </div>
+    <div class="row">
+      <button id="keepalive">保活（模拟活动）</button>
+    </div>
+    <p id="actionHint" class="hint"></p>
     <p class="hint">
       MCP 服务就在本扩展内运行，只通过浏览器扩展之间的消息通信对外暴露
       （其他扩展用 <code>runtime.sendMessage(本扩展 ID, JSON-RPC)</code> 调用）。
       没有本地服务、没有端口、没有令牌；扩展不读取 cookie、不发起网络请求。
       在 <code>modelscope.cn/code/workspace</code> 打开工作区并保持标签页即可。
+      保活只在点击时触发一次，用来重置 1 小时无操作自动关闭的计时，不改变剩余运行时长。
     </p>
     <script src="popup.js"></script>
   </body>
